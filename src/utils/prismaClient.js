@@ -5,13 +5,15 @@ const { PrismaMariaDb } = require('@prisma/adapter-mariadb');
 let prisma;
 
 try {
-  const dbUrl = process.env.DATABASE_URL || 'mysql://root:@127.0.0.1:3306/hero_logistics';
+  // const dbUrl = process.env.DATABASE_URL || 'mysql://root:@127.0.0.1:3306/hero_logistics';
+  const dbUrl = process.env.DATABASE_URL || 'mysql://root:@127.0.0.1:3306/herologi';
   const urlObj = new URL(dbUrl);
   const host = (urlObj.hostname === 'localhost' || !urlObj.hostname) ? '127.0.0.1' : urlObj.hostname;
   const port = Number(urlObj.port) || 3306;
   const user = urlObj.username || 'root';
   const password = urlObj.password || '';
-  const database = urlObj.pathname.replace(/^\//, '') || 'hero_logistics';
+  // const database = urlObj.pathname.replace(/^\//, '') || 'hero_logistics';
+  const database = urlObj.pathname.replace(/^\//, '') || 'herologi';
 
   const adapter = new PrismaMariaDb({
     host,

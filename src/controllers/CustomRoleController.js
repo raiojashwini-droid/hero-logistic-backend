@@ -360,6 +360,16 @@ exports.update = async (req, res, next) => {
       targetId = override.id;
     }
 
+    // Rename — only for a company's own (non-system) custom role. System roles keep their name.
+    const requestedName = typeof _ignored === 'string' ? _ignored.trim() : '';
+    if (requestedName && requestedName !== existing.name && !existing.isSystem && targetId === targetRealId) {
+      const callerCompanyId = req.tenantId || req.user?.companyId || null;
+      if (!isSuperAdmin && (!existing.companyId || existing.companyId !== callerCompanyId)) {
+        return sendError(res, { code: ERROR_CODES.NOT_FOUND, message: 'Role not found' }, HTTP_STATUS.NOT_FOUND);
+      }
+      await prisma.customRole.update({ where: { id: targetRealId }, data: { name: requestedName } });
+    }
+
     // Save permissions
     if (sanitizedPerms && typeof sanitizedPerms === 'object') {
       await prisma.customPermission.deleteMany({ where: { roleId: targetId } });

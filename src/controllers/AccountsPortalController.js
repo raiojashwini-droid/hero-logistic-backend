@@ -176,10 +176,13 @@ exports.getInvoices = async (req, res, next) => {
       invoiceScope = { customer: { companyId: 'IMPOSSIBLE_TENANT_ID_NO_ACCESS' } };
     }
     let where = { ...invoiceScope };
+    // Customer portal: a linked customer only sees its own invoices
+    const scopedCustomerId = await require('../utils/customerScope').getCustomerScopeId(req);
+    if (scopedCustomerId) where.customerId = scopedCustomerId;
 
     if (status && status !== 'ALL') {
       if (status === 'REVIEW') {
-        where.status = { in: ['DRAFT', 'IN_REVIEW'] };
+        where.status = 'DRAFT';
       } else if (status === 'SENT') {
         where.status = 'SENT';
       } else if (status === 'PAID') {
@@ -648,7 +651,7 @@ exports.getPayrollRuns = async (req, res, next) => {
           allowances: 0,
           overtime: 0,
           reimbursements: 0,
-          status: period.status === 'PAID' ? 'Paid' : (period.status === 'APPROVED' ? 'Approved' : 'Draft'),
+          status: period.status === 'PAID' ? 'Paid' : ((period.status === 'APPROVED' || period.status === 'PROCESSING') ? 'Approved' : (period.status === 'CANCELLED' ? 'Cancelled' : 'Draft')),
           createdBy: 'System Engine',
           createdOn: new Date(period.createdAt).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })
         };
@@ -811,20 +814,37 @@ exports.calculatePayroll = async (req, res, next) => {
   }
 };
 
+// A pay run in the UI is the group of pay periods that start on the same day: id "PAYROLL-YYYYMMDD".
+// Build a where-clause that targets ONLY that run (or one pay period by its id) inside the caller's company.
+const payRunPeriodWhere = (id, companyId) => {
+  const base = companyId ? { companyId } : {};
+  const m = /^PAYROLL-(\d{4})(\d{2})(\d{2})$/.exec(String(id || '').trim());
+  if (m) {
+    const start = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])));
+    const end = new Date(start.getTime() + 24 * 60 * 60 * 1000);
+    return { ...base, periodStart: { gte: start, lt: end } };
+  }
+  if (id && String(id).trim() && String(id).trim() !== 'ALL') return { ...base, id: String(id).trim() };
+  return null;
+};
+
 exports.approvePayrollRun = async (req, res, next) => {
   try {
     const { id } = req.params;
     const companyId = await resolveCompanyId(req);
 
-    await prisma.payPeriod.updateMany({
-      where: {
-        companyId,
-        status: 'DRAFT'
-      },
-      data: {
-        status: 'APPROVED'
-      }
+    const runWhere = payRunPeriodWhere(id, companyId);
+    if (!runWhere) {
+      return sendError(res, { code: 'VALIDATION_ERROR', message: 'A pay run id is required.' }, 400);
+    }
+    // PayPeriodStatus has no APPROVED value: PROCESSING = approved, waiting for payment
+    const approved = await prisma.payPeriod.updateMany({
+      where: { ...runWhere, status: { in: ['DRAFT', 'PENDING'] } },
+      data: { status: 'PROCESSING' }
     });
+    if (approved.count === 0) {
+      return sendError(res, { code: 'CONFLICT', message: `Pay run ${id} has nothing to approve (it is already approved, paid, cancelled or not found).` }, 409);
+    }
 
     await prisma.auditLog.create({
       data: {
@@ -848,14 +868,15 @@ exports.disburseEmployeePay = async (req, res, next) => {
     const targetId = id || payRunId || 'ALL';
     const companyId = await resolveCompanyId(req);
 
-    await prisma.payPeriod.updateMany({
-      where: {
-        ...(companyId && { companyId })
-      },
-      data: {
-        status: 'PAID'
-      }
+    // Only the chosen run is paid. "ALL" (no id given) keeps the old behaviour for this company, but never pays cancelled periods.
+    const runWhere = targetId === 'ALL' ? (companyId ? { companyId } : {}) : payRunPeriodWhere(targetId, companyId);
+    const paid = await prisma.payPeriod.updateMany({
+      where: { ...runWhere, status: { notIn: ['PAID', 'CANCELLED'] } },
+      data: { status: 'PAID' }
     });
+    if (paid.count === 0) {
+      return sendError(res, { code: 'CONFLICT', message: `Pay run ${targetId} has nothing to pay (it is already paid, cancelled or not found).` }, 409);
+    }
 
     await prisma.auditLog.create({
       data: {
@@ -877,14 +898,17 @@ exports.cancelPayrollRun = async (req, res, next) => {
     const { id } = req.params;
     const companyId = await resolveCompanyId(req);
 
-    await prisma.payPeriod.updateMany({
-      where: {
-        ...(companyId && { companyId })
-      },
-      data: {
-        status: 'CANCELLED'
-      }
+    const runWhere = payRunPeriodWhere(id, companyId);
+    if (!runWhere) {
+      return sendError(res, { code: 'VALIDATION_ERROR', message: 'A pay run id is required.' }, 400);
+    }
+    const cancelled = await prisma.payPeriod.updateMany({
+      where: { ...runWhere, status: { notIn: ['PAID', 'CANCELLED'] } },
+      data: { status: 'CANCELLED' }
     });
+    if (cancelled.count === 0) {
+      return sendError(res, { code: 'CONFLICT', message: `Pay run ${id} cannot be cancelled (it is paid, already cancelled or not found).` }, 409);
+    }
 
     await prisma.auditLog.create({
       data: {
@@ -937,7 +961,7 @@ exports.getContractorClaims = async (req, res, next) => {
         amountExGst: exGst,
         gst,
         totalIncGst: amount,
-        status: exp.status === 'APPROVED' ? 'Approved' : exp.status === 'PAID' ? 'Paid' : 'Pending Approval',
+        status: exp.status === 'APPROVED' ? 'Approved' : exp.status === 'PAID' ? 'Paid' : (exp.status === 'REJECTED' ? 'Cancelled' : 'Pending Approval'),
         paymentMethod: exp.description?.includes('EFT') ? 'EFT' : 'Bank Transfer',
         bankName: `${exp.vendorName || 'Contractor'} Account`,
         bsbAccount: 'BSB / ACC',
@@ -979,18 +1003,39 @@ exports.getContractorClaims = async (req, res, next) => {
   }
 };
 
+// Find ONE manual contractor claim (load_expense type=CONTRACTOR) in this company by its UI id "CC-XXXXXXXX" or its db id.
+const findManualContractorClaim = async (id, companyId) => {
+  const raw = String(id || '').trim();
+  if (!raw || /^CC-LOAD-/i.test(raw)) return null;
+  const scope = { ...(companyId && { companyId }), type: 'CONTRACTOR' };
+  const direct = await prisma.loadExpense.findFirst({ where: { ...scope, id: raw } });
+  if (direct) return direct;
+  const m = /^CC-([A-Z0-9-]{8})$/i.exec(raw);
+  if (!m) return null;
+  const suffix = m[1].toUpperCase();
+  const candidates = await prisma.loadExpense.findMany({ where: scope, select: { id: true } });
+  const hits = candidates.filter(c => c.id.slice(-8).toUpperCase() === suffix);
+  if (hits.length !== 1) return null;
+  return prisma.loadExpense.findFirst({ where: { id: hits[0].id } });
+};
+
 exports.approveContractorClaim = async (req, res, next) => {
   try {
     const { id } = req.params;
     const companyId = await resolveCompanyId(req);
 
-    // Try to update in load_expense if dbId exists
-    try {
-      await prisma.loadExpense.updateMany({
-        where: { ...( companyId && { companyId }), type: 'CONTRACTOR', status: 'PENDING' },
-        data: { status: 'APPROVED' }
-      });
-    } catch (_) {}
+    // Approve ONLY the chosen claim (previously every pending claim was approved)
+    if (/^CC-LOAD-/i.test(String(id || ''))) {
+      return sendError(res, { code: 'CONFLICT', message: 'This claim is calculated from a load. It is approved automatically when the load is completed.' }, 409);
+    }
+    const claim = await findManualContractorClaim(id, companyId);
+    if (!claim) {
+      return sendError(res, { code: 'NOT_FOUND', message: 'Contractor claim not found.' }, 404);
+    }
+    if (claim.status !== 'PENDING') {
+      return sendError(res, { code: 'CONFLICT', message: `Contractor claim ${id} is already ${String(claim.status).toLowerCase()}.` }, 409);
+    }
+    await prisma.loadExpense.update({ where: { id: claim.id }, data: { status: 'APPROVED' } });
 
     await prisma.auditLog.create({
       data: {
@@ -1002,6 +1047,76 @@ exports.approveContractorClaim = async (req, res, next) => {
     });
 
     return sendSuccess(res, { success: true, message: `Contractor claim ${id} approved for payment.` });
+  } catch (error) {
+    next(error);
+  }
+};
+
+exports.rejectContractorClaim = async (req, res, next) => {
+  try {
+    const { id } = req.params;
+    const companyId = await resolveCompanyId(req);
+    if (/^CC-LOAD-/i.test(String(id || ''))) {
+      return sendError(res, { code: 'CONFLICT', message: 'This claim is calculated from a load and cannot be rejected here.' }, 409);
+    }
+    const claim = await findManualContractorClaim(id, companyId);
+    if (!claim) {
+      return sendError(res, { code: 'NOT_FOUND', message: 'Contractor claim not found.' }, 404);
+    }
+    if (claim.status !== 'PENDING') {
+      return sendError(res, { code: 'CONFLICT', message: `Contractor claim ${id} is already ${String(claim.status).toLowerCase()} and cannot be rejected.` }, 409);
+    }
+    await prisma.loadExpense.update({ where: { id: claim.id }, data: { status: 'REJECTED' } });
+
+    await prisma.auditLog.create({
+      data: {
+        companyId,
+        action: `CONTRACTOR_CLAIM_REJECTED - Claim ID: ${id}${req.body?.reason ? ` - Reason: ${String(req.body.reason).slice(0, 300)}` : ''}`,
+        operator: req.user?.email || 'accounts@hero.com',
+        ipAddress: req.ip || '127.0.0.1'
+      }
+    });
+
+    return sendSuccess(res, { success: true, message: `Contractor claim ${id} rejected.` });
+  } catch (error) {
+    next(error);
+  }
+};
+
+exports.updateContractorClaim = async (req, res, next) => {
+  try {
+    const { id } = req.params;
+    const companyId = await resolveCompanyId(req);
+    if (/^CC-LOAD-/i.test(String(id || ''))) {
+      return sendError(res, { code: 'CONFLICT', message: 'This claim is calculated from a load and cannot be edited here. Edit the load instead.' }, 409);
+    }
+    const claim = await findManualContractorClaim(id, companyId);
+    if (!claim) {
+      return sendError(res, { code: 'NOT_FOUND', message: 'Contractor claim not found.' }, 404);
+    }
+    if (claim.status !== 'PENDING') {
+      return sendError(res, { code: 'CONFLICT', message: 'Only claims that are still pending approval can be edited.' }, 409);
+    }
+    const { contractor, reference, claimDate, amountExGst, description } = req.body;
+    const data = {};
+    if (contractor !== undefined) {
+      if (!String(contractor).trim()) return sendError(res, { code: 'VALIDATION_ERROR', message: 'Contractor name is required.' }, 400);
+      data.vendorName = String(contractor).trim();
+    }
+    if (description !== undefined) data.description = String(description || '').trim() || 'Transport Services';
+    if (reference !== undefined) data.receiptUrl = String(reference || '').trim() || null;
+    if (claimDate !== undefined && claimDate) {
+      const d = new Date(claimDate);
+      if (isNaN(d.getTime())) return sendError(res, { code: 'VALIDATION_ERROR', message: 'Invalid claim date.' }, 400);
+      data.date = d;
+    }
+    if (amountExGst !== undefined) {
+      const amount = parseFloat(amountExGst);
+      if (!Number.isFinite(amount) || amount <= 0) return sendError(res, { code: 'VALIDATION_ERROR', message: 'Amount must be greater than 0.' }, 400);
+      data.amount = Math.round(amount * 1.1 * 100) / 100; // stored as total inc GST (same as create)
+    }
+    const saved = await prisma.loadExpense.update({ where: { id: claim.id }, data });
+    return sendSuccess(res, { success: true, dbId: saved.id, message: `Contractor claim ${id} updated.` });
   } catch (error) {
     next(error);
   }

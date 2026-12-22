@@ -8,6 +8,7 @@
     "dev": "nodemon index.js",
     "postinstall": "prisma generate",
     "generate": "prisma generate",
+    "lint:dupes": "node scripts/check_duplicate_exports.js",
     "test": "echo \"Error: no test specified\" && exit 1"
   },
   "keywords": [],
@@ -22,6 +23,8 @@
     "cors": "^2.8.6",
     "dotenv": "^17.4.2",
     "express": "^5.2.1",
+    "express-rate-limit": "^8.7.6",
+    "helmet": "^8.3.1",
     "jsonwebtoken": "^9.0.3",
     "mariadb": "^3.5.3",
     "prisma": "^7.9.1"

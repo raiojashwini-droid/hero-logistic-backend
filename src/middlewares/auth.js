@@ -1,25 +1,79 @@
 const jwt = require('jsonwebtoken');
 const { HTTP_STATUS, ERROR_CODES } = require('../config/constants');
 const { sendError } = require('../utils/apiResponse');
+const { JWT_SECRET } = require('../config/env');
+
+/**
+ * Reads the access token: Authorization Bearer header first, then the HttpOnly cookie.
+ */
+const extractToken = (req) => {
+  // 1. Explicit Authorization Bearer header takes top precedence (SPA active session)
+  if (req.headers.authorization && req.headers.authorization.startsWith('Bearer ')) {
+    const candidate = req.headers.authorization.split(' ')[1];
+    if (candidate && candidate.trim() && candidate !== 'null' && candidate !== 'undefined') {
+      return candidate.trim();
+    }
+  }
+  // 2. Fallback to HttpOnly cookie only if Authorization header is not provided
+  if (req.cookies?.accessToken) return req.cookies.accessToken;
+  return null;
+};
+
+/**
+ * Verifies the token and fills req.user / req.tenantId from the database user.
+ * Returns true on success, false if the token is invalid or expired.
+ * The result is remembered on req so a second call for the same request does no extra work.
+ */
+const resolveAuthenticatedUser = async (req, token) => {
+  if (req._authResolved && req._authToken === token && req.user) return true;
+
+  let decoded;
+  try {
+    decoded = jwt.verify(token, JWT_SECRET);
+  } catch (e) {
+    return false;
+  }
+  const userId = decoded.userId || decoded.id;
+  req.user = { ...decoded, id: userId, userId };
+
+  try {
+    const prisma = require('../utils/prismaClient');
+    const dbUser = await prisma.user.findUnique({
+      where: { id: userId },
+      include: {
+        customRole: {
+          include: {
+            permissions: true
+          }
+        }
+      }
+    });
+    if (dbUser) {
+      req.user.companyId = dbUser.companyId || req.user.companyId || null;
+      req.user.tenantId = dbUser.companyId || req.user.tenantId || null;
+      req.user.branchId = dbUser.branchId || null;
+      req.user.role = dbUser.role || req.user.role;
+      req.user.permissions = dbUser.customRole?.permissions?.map(p => p.actionString) || [];
+    }
+  } catch (userDbErr) {
+    console.warn('Auth middleware dbUser lookup warning:', userDbErr?.message || userDbErr);
+  }
+
+  req.tenantId = req.user?.companyId || req.user?.tenantId || null;
+  req.companyId = req.tenantId;
+  req._authResolved = true;
+  req._authToken = token;
+  return true;
+};
+
+exports.extractToken = extractToken;
+exports.resolveAuthenticatedUser = resolveAuthenticatedUser;
 
 /**
  * Verifies JWT from HttpOnly cookie or Authorization Bearer header
  */
 exports.verifyToken = async (req, res, next) => {
-  let token = null;
-
-  // 1. Explicit Authorization Bearer header takes top precedence (SPA active session)
-  if (req.headers.authorization && req.headers.authorization.startsWith('Bearer ')) {
-    const candidate = req.headers.authorization.split(' ')[1];
-    if (candidate && candidate.trim() && candidate !== 'null' && candidate !== 'undefined') {
-      token = candidate.trim();
-    }
-  }
-
-  // 2. Fallback to HttpOnly cookie only if Authorization header is not provided
-  if (!token && req.cookies?.accessToken) {
-    token = req.cookies.accessToken;
-  }
+  const token = extractToken(req);
 
   if (!token) {
     return sendError(res, {
@@ -28,45 +82,14 @@ exports.verifyToken = async (req, res, next) => {
     }, HTTP_STATUS.UNAUTHORIZED);
   }
 
-  try {
-    const secret = process.env.JWT_SECRET || 'fallback-secret-for-dev-only';
-    const decoded = jwt.verify(token, secret);
-    const userId = decoded.userId || decoded.id;
-    req.user = { ...decoded, id: userId, userId };
-
-    try {
-      const prisma = require('../utils/prismaClient');
-      const dbUser = await prisma.user.findUnique({
-        where: { id: userId },
-        include: {
-          customRole: {
-            include: {
-              permissions: true
-            }
-          }
-        }
-      });
-      if (dbUser) {
-        req.user.companyId = dbUser.companyId || req.user.companyId || null;
-        req.user.tenantId = dbUser.companyId || req.user.tenantId || null;
-        req.user.branchId = dbUser.branchId || null;
-        req.user.role = dbUser.role || req.user.role;
-        req.user.permissions = dbUser.customRole?.permissions?.map(p => p.actionString) || [];
-      }
-    } catch (userDbErr) {
-      console.warn('Auth middleware dbUser lookup warning:', userDbErr?.message || userDbErr);
-    }
-
-    req.tenantId = req.user?.companyId || req.user?.tenantId || null;
-    req.companyId = req.tenantId;
-
-    next();
-  } catch (error) {
+  const ok = await resolveAuthenticatedUser(req, token);
+  if (!ok) {
     return sendError(res, {
       code: ERROR_CODES.UNAUTHORIZED_ACCESS,
       message: 'Invalid or expired access token.'
     }, HTTP_STATUS.UNAUTHORIZED);
   }
+  next();
 };
 
 /**

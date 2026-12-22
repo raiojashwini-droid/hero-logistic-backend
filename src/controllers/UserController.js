@@ -34,6 +34,25 @@ const mapRoleEnum = (roleStr) => {
   return 'COMPANY_ADMIN';
 };
 
+// Same mapping as mapRoleEnum, but returns null for a missing/unknown role instead of COMPANY_ADMIN.
+const mapRoleEnumStrict = (roleStr) => {
+  if (!roleStr) return null;
+  const rUpper = String(roleStr).toUpperCase().trim().replace(/\s+/g, '_');
+  if (PLATFORM_ROLES.includes(rUpper) || TENANT_ROLES.includes(rUpper)) return rUpper;
+  if (rUpper === 'ADMIN') return 'COMPANY_ADMIN';
+  if (rUpper === 'DISPATCH_MANAGER') return 'DISPATCHER';
+  if (rUpper === 'WAREHOUSE_MANAGER') return 'WAREHOUSE';
+  if (rUpper === 'CUSTOMER_USER') return 'CUSTOMER';
+  return null;
+};
+
+// Who is making the request. SUPER_ADMIN and COMPANY_ADMIN keep full user management;
+// other company roles get the limits below (role-permission hardening).
+const requesterRole = (req) => String(req.user?.role || '').toUpperCase().trim();
+const isFullUserAdmin = (req) => ['SUPER_ADMIN', 'COMPANY_ADMIN'].includes(requesterRole(req));
+const forbid = (res, message) => sendError(res, { code: ERROR_CODES.UNAUTHORIZED_ACCESS, message }, HTTP_STATUS.FORBIDDEN);
+const ADMIN_ONLY_MSG = 'Only a Company Admin can create or change admin users.';
+
 // Helper to map UI status string to DB UserStatus enum
 const mapStatusEnum = (statusStr) => {
   if (!statusStr) return 'ACTIVE';
@@ -55,6 +74,7 @@ exports.getAll = async (req, res, next) => {
         return sendList(res, [], buildPaginationMeta(0, currentPage, pageSize, req.query.sort));
       }
       where.companyId = companyId;
+      if (requesterRole(req) === 'CUSTOMER') where.role = 'CUSTOMER';
     } else if (req.query.companyId) {
       where.companyId = req.query.companyId;
     }
@@ -87,6 +107,7 @@ exports.getById = async (req, res, next) => {
         return sendError(res, { code: ERROR_CODES.NOT_FOUND, message: 'User not found' }, HTTP_STATUS.NOT_FOUND);
       }
       where.companyId = companyId;
+      if (requesterRole(req) === 'CUSTOMER') where.role = 'CUSTOMER';
     }
 
     const data = await prisma.user.findFirst({ where });
@@ -117,7 +138,20 @@ exports.create = async (req, res, next) => {
       }, HTTP_STATUS.BAD_REQUEST);
     }
 
-    const roleEnum = mapRoleEnum(role);
+    let roleEnum = mapRoleEnum(role);
+    if (!isFullUserAdmin(req)) {
+      if (requesterRole(req) === 'CUSTOMER') {
+        // A customer can only add more customer users for their own portal.
+        roleEnum = 'CUSTOMER';
+      } else {
+        const strictRole = mapRoleEnumStrict(role);
+        if (!strictRole) {
+          return sendError(res, { code: ERROR_CODES.VALIDATION_ERROR, message: 'Please choose a valid role for this user.' }, HTTP_STATUS.BAD_REQUEST);
+        }
+        if (strictRole === 'COMPANY_ADMIN') return forbid(res, ADMIN_ONLY_MSG);
+        roleEnum = strictRole;
+      }
+    }
     const statusEnum = mapStatusEnum(status);
     const rawPassword = (passwordSetupType === 'EMAIL_LINK' || !password)
       ? `HeroSetup_${Date.now().toString(36)}!${Math.floor(Math.random() * 1000)}`
@@ -170,6 +204,19 @@ exports.create = async (req, res, next) => {
       delete data.password;
     }
 
+    // Link a customer-portal user to the Customer chosen in Company Settings.
+    // The link is by email (see utils/customerScope.js); only fill the Customer email when it is empty.
+    if (roleEnum === 'CUSTOMER' && req.body.customerId && data?.companyId && isFullUserAdmin(req)) {
+      try {
+        await prisma.customer.updateMany({
+          where: { id: String(req.body.customerId), companyId: data.companyId, OR: [{ email: null }, { email: '' }] },
+          data: { email: data.email }
+        });
+      } catch (linkErr) {
+        console.warn('Customer portal link warning:', linkErr?.message);
+      }
+    }
+
     return sendSuccess(res, data, HTTP_STATUS.CREATED);
   } catch (error) {
     if (error.code === 'P2002') {
@@ -202,6 +249,26 @@ exports.update = async (req, res, next) => {
           message: 'User not found in this company context'
         }, HTTP_STATUS.NOT_FOUND);
       }
+
+      if (!isFullUserAdmin(req)) {
+        const isSelf = String(existingUser.id) === String(req.user?.id || req.user?.userId);
+        if (requesterRole(req) === 'CUSTOMER') {
+          if (existingUser.role !== 'CUSTOMER') return forbid(res, 'You can only manage customer portal users.');
+          if (role !== undefined) req.body.role = 'CUSTOMER';
+        } else {
+          if (existingUser.role === 'COMPANY_ADMIN' && !isSelf) return forbid(res, ADMIN_ONLY_MSG);
+          if (role !== undefined) {
+            const strictRole = mapRoleEnumStrict(role);
+            if (strictRole !== existingUser.role) {
+              if (isSelf) return forbid(res, 'You cannot change your own role.');
+              if (!strictRole) {
+                return sendError(res, { code: ERROR_CODES.VALIDATION_ERROR, message: 'Please choose a valid role for this user.' }, HTTP_STATUS.BAD_REQUEST);
+              }
+              if (strictRole === 'COMPANY_ADMIN') return forbid(res, ADMIN_ONLY_MSG);
+            }
+          }
+        }
+      }
     }
 
     const updateData = {};
@@ -211,8 +278,8 @@ exports.update = async (req, res, next) => {
     if (status !== undefined) updateData.status = mapStatusEnum(status);
     
     let roleEnum = undefined;
-    if (role !== undefined) {
-      roleEnum = mapRoleEnum(role);
+    if (req.body.role !== undefined) {
+      roleEnum = mapRoleEnum(req.body.role);
       if (req.user?.role !== 'SUPER_ADMIN' && PLATFORM_ROLES.includes(roleEnum)) {
         return sendError(res, {
           code: ERROR_CODES.UNAUTHORIZED_ACCESS,
@@ -327,6 +394,10 @@ exports.updateProfile = async (req, res, next) => {
     }
 
     if (newPassword && newPassword.trim().length > 0) {
+      // Changing your own password always needs the current one
+      if (!currentPassword) {
+        return sendError(res, { code: ERROR_CODES.VALIDATION_ERROR, message: 'Please enter your current password.' }, HTTP_STATUS.BAD_REQUEST);
+      }
       if (currentPassword) {
         const isMatch = await bcrypt.compare(currentPassword, currentUser.password);
         if (!isMatch) {
@@ -372,6 +443,12 @@ exports.delete = async (req, res, next) => {
           code: ERROR_CODES.NOT_FOUND,
           message: 'User not found in this company context'
         }, HTTP_STATUS.NOT_FOUND);
+      }
+      if (!isFullUserAdmin(req)) {
+        if (requesterRole(req) === 'CUSTOMER' && existingUser.role !== 'CUSTOMER') {
+          return forbid(res, 'You can only manage customer portal users.');
+        }
+        if (existingUser.role === 'COMPANY_ADMIN') return forbid(res, ADMIN_ONLY_MSG);
       }
     }
 

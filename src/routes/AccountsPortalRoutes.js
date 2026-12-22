@@ -36,6 +36,8 @@ router.post('/employee-pay/disburse', ctrl.disburseEmployeePay);
 router.get('/contractors/claims', ctrl.getContractorClaims);
 router.post('/contractors/claims', ctrl.createContractorClaim);
 router.put('/contractors/claims/:id/approve', ctrl.approveContractorClaim);
+router.put('/contractors/claims/:id/reject', ctrl.rejectContractorClaim);
+router.put('/contractors/claims/:id', ctrl.updateContractorClaim);
 
 // 6. Expenses
 router.get('/expenses', ctrl.getExpenses);

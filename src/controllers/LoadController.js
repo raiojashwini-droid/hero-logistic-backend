@@ -300,6 +300,21 @@ exports.create = async (req, res, next) => {
       payload.items = { create: itemsData };
     }
 
+    // Strict tenant validation for all relation IDs before saving
+    const { validateLoadRelationTenancy } = require('../utils/tenantRelationValidator');
+    const relCheck = await validateLoadRelationTenancy({
+      companyId: payload.companyId,
+      customerId: payload.customerId,
+      driverId: payload.driverId,
+      truckId: payload.truckId,
+      trailerId: payload.trailerId,
+      billedCustomerIds: payload.billedCustomerIds,
+      items: Array.isArray(req.body.items) ? req.body.items : []
+    });
+    if (!relCheck.valid) {
+      return sendError(res, { code: ERROR_CODES.VALIDATION_ERROR, message: relCheck.message }, HTTP_STATUS.BAD_REQUEST);
+    }
+
     const agreedRate = payload.rate || payload.price || payload.revenue || payload.customerRate || null;
     let agreedDriverPay = payload.driverPay || payload.driverRate || null;
 
@@ -307,7 +322,7 @@ exports.create = async (req, res, next) => {
     if (payload.driverId && !agreedDriverPay) {
       try {
         const { calculateDriverPayForLoad } = require('../utils/driverPayCalculator');
-        const assignedDriver = await prisma.driver.findUnique({ where: { id: payload.driverId } });
+        const assignedDriver = await prisma.driver.findFirst({ where: { id: payload.driverId, ...(payload.companyId && { companyId: payload.companyId }) } });
         if (assignedDriver) {
           const calc = calculateDriverPayForLoad({ driver: assignedDriver, load: payload });
           if (calc && calc.grossPay > 0) {
@@ -499,6 +514,19 @@ exports.update = async (req, res, next) => {
       }, HTTP_STATUS.NOT_FOUND);
     }
 
+    const { validateLoadRelationTenancy } = require('../utils/tenantRelationValidator');
+    const relCheck = await validateLoadRelationTenancy({
+      companyId: targetLoad.companyId,
+      customerId: updateData.customerId,
+      driverId: updateData.driverId,
+      truckId: updateData.truckId,
+      trailerId: updateData.trailerId,
+      items: Array.isArray(updateData.items) ? updateData.items : []
+    });
+    if (!relCheck.valid) {
+      return sendError(res, { code: ERROR_CODES.VALIDATION_ERROR, message: relCheck.message }, HTTP_STATUS.BAD_REQUEST);
+    }
+
     // Handle stops update
     let stopsInput = updateData.stops;
     delete updateData.stops;
@@ -560,6 +588,10 @@ exports.update = async (req, res, next) => {
     }
 
     const cleanedData = cleanLoadPayload(updateData);
+    // Keep the payroll-credited marker so an edit never causes the driver to be paid twice
+    if (cleanedData.notes !== undefined) {
+      cleanedData.notes = require('../utils/loadNotesTags').keepPayrollCreditTag(cleanedData.notes, targetLoad.notes);
+    }
 
     const data = await prisma.load.update({
       where: { id: targetLoad.id },
@@ -639,6 +671,20 @@ exports.delete = async (req, res, next) => {
 
     if (!targetLoad) {
       return res.status(HTTP_STATUS.NO_CONTENT).send();
+    }
+
+    // Customer portal: a linked customer can only delete its own loads
+    const scopedCustomerId = await require('../utils/customerScope').getCustomerScopeId(req);
+    if (scopedCustomerId && targetLoad.customerId !== scopedCustomerId) {
+      return sendError(res, { code: ERROR_CODES.NOT_FOUND, message: 'Load not found' }, HTTP_STATUS.NOT_FOUND);
+    }
+
+    // Customers may only cancel/delete their own bookings before dispatch has started work on them.
+    if (String(req.user?.role || '').toUpperCase() === 'CUSTOMER' && !['DRAFT', 'REQUESTED', 'PLANNED'].includes(targetLoad.status)) {
+      return sendError(res, {
+        code: ERROR_CODES.UNAUTHORIZED_ACCESS,
+        message: 'This load is already assigned or in progress. Please contact the dispatcher to cancel it.'
+      }, HTTP_STATUS.FORBIDDEN);
     }
 
     // Cascade delete child records
@@ -809,6 +855,7 @@ exports.getPlanningBoard = async (req, res, next) => {
       return {
         id: d.id,
         name: driverName,
+        phone: d.phone || null,
         status: mappedLoads.length > 0 ? 'On Duty' : 'Standby',
         statusColor: mappedLoads.length > 0 ? 'emerald' : 'blue',
         vehicleType: d.preferredVehicle || 'Volvo FH16 750',

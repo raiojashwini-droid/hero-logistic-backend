@@ -143,30 +143,34 @@ async function calculateDriverPay({ driver, startDate, endDate, companyId }) {
     targetLoads = loads;
   }
 
-  // Calculate per-load pay from driver loads
+  // Calculate per-load pay: every delivered load earns its own pay (same as payroll crediting),
+  // not just the latest one.
   let totalLoadAmount = 0;
-  if (targetLoads.length > 0) {
-    // Sort descending to get the latest delivered load first
-    const sorted = [...targetLoads].sort((a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0));
-    const primaryLoad = sorted[0];
-    const calcRes = calculatePerLoadDriverPay({ load: primaryLoad, driverRate: rawRate, driver });
-    totalLoadAmount = calcRes.grossPay || 0;
+  const deliveredForPay = targetLoads.filter(l => ['DELIVERED', 'COMPLETED', 'CLOSED'].includes(l.status));
+  for (const l of deliveredForPay) {
+    const calcRes = calculatePerLoadDriverPay({ load: l, driverRate: rawRate, driver });
+    totalLoadAmount += (calcRes.grossPay || 0);
   }
+  totalLoadAmount = Math.round(totalLoadAmount * 100) / 100;
 
   // Only use schedule rate as fallback if there are actual completed loads
   if (totalLoadAmount <= 0 && defaultScheduleRate > 0 && completedLoadsCount > 0) {
     totalLoadAmount = defaultScheduleRate;
   }
 
-  if (normalizedType.includes('load')) {
-    // === PER LOAD ===
+  // Same pay-type rules as payroll crediting (autoCreditDriverPayroll):
+  // "hour" = hourly, "km" = per km, anything else (Per Load, Flat rate, ...) = per load.
+  const isKmType = normalizedType.includes('km') || normalizedType.includes('kilometre');
+  const isHourlyType = normalizedType.includes('hour');
+  if (!isKmType && !isHourlyType) {
+    // === PER LOAD / FLAT RATE ===
     // Only calculate pay if driver has actual completed loads
     if (completedLoadsCount > 0) {
       loadAllowance = Math.round(totalLoadAmount * 100) / 100;
-      basePay = loadAllowance;
+      basePay = 0; // pay is in loadAllowance; setting basePay too counted it twice in gross
     }
     // If no loads completed yet, pay stays at $0.00
-  } else if (normalizedType.includes('km') || normalizedType.includes('kilometre')) {
+  } else if (isKmType) {
     // === PER KM ===
     const calc = calculatePerKmDriverPay({ distanceKm: totalKmDriven, perKmRate: rawRate });
     distanceAllow = calc.grossPay;

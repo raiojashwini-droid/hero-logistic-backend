@@ -53,6 +53,7 @@ router.post('/documents', DriverPortalController.uploadDriverDocument);
 // Timesheets & Clock In/Out
 router.get('/timesheets', DriverPortalController.getTimesheets);
 router.get('/timesheet', DriverPortalController.getTimesheets);
+router.get('/timesheet/today', DriverPortalController.getTodayTimesheet);
 router.post('/timesheets/clock', DriverPortalController.clockIn);
 router.post('/timesheets/clock-in', DriverPortalController.clockIn);
 router.post('/timesheet/clock-in', DriverPortalController.clockIn);
@@ -65,12 +66,21 @@ router.post('/timesheets/submit', DriverPortalController.submitTimesheet);
 
 // Payroll & Pay History
 router.get('/payroll', DriverPortalController.getPayrollData);
+router.get('/payroll/history', DriverPortalController.getPayrollHistory);
+router.get('/payroll/:id/payslip', DriverPortalController.downloadPayslip);
 router.post('/payroll/settings', DriverPortalController.updatePaymentSettings);
 router.post('/payroll/bank', DriverPortalController.updateBankDetails);
 
+// Notifications
+router.get('/notifications', DriverPortalController.getNotifications);
+router.patch('/notifications/:id/read', DriverPortalController.markNotificationRead);
+router.patch('/notifications/read-all', DriverPortalController.markAllNotificationsRead);
+
 // Trailer Swap & Equipment Change
 router.get('/trailer-swap', DriverPortalController.getTrailerSwapData);
+router.get('/trailer-swap/:loadId', DriverPortalController.getTrailerSwapData);
 router.post('/trailer-swap', DriverPortalController.confirmTrailerSwap);
+router.post('/trailer-swap/:loadId', DriverPortalController.confirmTrailerSwap);
 
 // Offline Sync
 router.get('/offline-sync', DriverPortalController.getOfflineSyncData);

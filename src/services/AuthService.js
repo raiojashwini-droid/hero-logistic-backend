@@ -1,8 +1,8 @@
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const prisma = require('../utils/prismaClient');
+const { JWT_SECRET } = require('../config/env');
 
-const SECRET = process.env.JWT_SECRET || 'fallback-secret-for-dev-only';
 const EXPIRES_IN = process.env.JWT_EXPIRES_IN || '15m';
 const REFRESH_SECRET = process.env.JWT_REFRESH_SECRET || 'fallback-refresh-secret';
 const REFRESH_EXPIRES_IN = '7d';
@@ -176,7 +176,7 @@ class AuthService {
     // 5. Generate JWT tokens
     const accessToken = jwt.sign(
       { userId: user.id, role: user.role, tenantId: user.companyId, companyId: user.companyId },
-      SECRET,
+      JWT_SECRET,
       { expiresIn: EXPIRES_IN }
     );
 

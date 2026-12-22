@@ -211,8 +211,24 @@ exports.updateStatus = async (req, res, next) => {
     const { status, loadId, driverStatus } = req.body;
     let targetLoadId = loadId;
 
-    if (!targetLoadId) {
+    // A duty-status change (On Duty / On Break ...) needs no load; a load status change does.
+    if (!targetLoadId && !driverStatus) {
       return sendError(res, { code: 'VALIDATION_ERROR', message: 'Load ID is strictly required to update status for Multiple Independent Loads.' }, 400);
+    }
+    if (status && !targetLoadId) {
+      return sendError(res, { code: 'VALIDATION_ERROR', message: 'Load ID is required to change a load status.' }, 400);
+    }
+
+    // Driver app duty labels -> DriverStatus enum (enum has no IN_TRANSIT / ON_BREAK values)
+    let dbDriverStatus = null;
+    if (driverStatus) {
+      const DUTY_LABELS = { 'on duty': 'AVAILABLE', 'in transit': 'ON_DUTY', 'on break': 'UNAVAILABLE', 'off duty': 'OFF_DUTY', 'on leave': 'ON_LEAVE' };
+      const VALID_DRIVER_STATUSES = ['ON_DUTY', 'OFF_DUTY', 'ON_LEAVE', 'UNAVAILABLE', 'AVAILABLE'];
+      const raw = String(driverStatus).trim();
+      dbDriverStatus = DUTY_LABELS[raw.toLowerCase()] || raw.toUpperCase();
+      if (!VALID_DRIVER_STATUSES.includes(dbDriverStatus)) {
+        return sendError(res, { code: 'VALIDATION_ERROR', message: `Unknown duty status "${driverStatus}".` }, 400);
+      }
     }
 
     let updatedLoad = null;
@@ -224,6 +240,12 @@ exports.updateStatus = async (req, res, next) => {
       if (cleanStatus.includes('DELIVER')) dbStatus = 'DELIVERED';
       else if (cleanStatus.includes('TRANSIT')) dbStatus = 'IN_TRANSIT';
       else if (cleanStatus.includes('DISPATCH')) dbStatus = 'DISPATCHED';
+      else if (cleanStatus === 'IN_PROGRESS' || cleanStatus === 'STARTED') dbStatus = 'IN_TRANSIT';
+
+      const VALID_LOAD_STATUSES = ['DRAFT', 'REQUESTED', 'PLANNED', 'ASSIGNED', 'IN_TRANSIT', 'ACTIVE', 'DELIVERED', 'COMPLETED', 'CANCELLED'];
+      if (!VALID_LOAD_STATUSES.includes(dbStatus)) {
+        return sendError(res, { code: 'VALIDATION_ERROR', message: `Unknown load status "${status}".` }, 400);
+      }
 
       // 1. Document Expiry Check (Step 4)
       if (dbStatus === 'IN_TRANSIT' || dbStatus === 'DISPATCHED') {
@@ -233,7 +255,8 @@ exports.updateStatus = async (req, res, next) => {
       }
 
       const currentLoad = await prisma.load.findUnique({ where: { id: targetLoadId } });
-      if (!currentLoad) return sendError(res, { code: 'NOT_FOUND', message: 'Load not found' }, 404);
+      // A driver may only change the status of a load assigned to them
+      if (!currentLoad || currentLoad.driverId !== driver.id) return sendError(res, { code: 'NOT_FOUND', message: 'Load not found' }, 404);
 
       // 2. Prevent Backward Status Transitions (Step 4)
       const lockedStatuses = ['DELIVERED', 'COMPLETED', 'CLOSED'];
@@ -244,7 +267,7 @@ exports.updateStatus = async (req, res, next) => {
       updatedLoad = await prisma.load.update({
         where: { id: targetLoadId },
         data: { status: dbStatus }
-      }).catch(() => null);
+      });
 
       if (dbStatus === 'DELIVERED' || dbStatus === 'COMPLETED') {
         try {
@@ -261,16 +284,17 @@ exports.updateStatus = async (req, res, next) => {
       }
     }
 
-    if (driverStatus) {
+    if (dbDriverStatus) {
       await prisma.driver.update({
         where: { id: driver.id },
-        data: { status: driverStatus }
-      }).catch(() => null);
+        data: { status: dbDriverStatus }
+      });
     }
 
     return sendSuccess(res, {
       message: 'Status updated successfully',
       status: status || driverStatus || 'Updated',
+      ...(dbDriverStatus ? { rawDriverStatus: dbDriverStatus } : {}),
       payrollCredited: !!autoPayroll
     });
   } catch (error) {
@@ -625,6 +649,7 @@ exports.getDashboard = async (req, res, next) => {
         name: driverName,
         driverCode: driverCode,
         status: currentStatusDisplay,
+        rawStatus: driver?.status || null,
         lastSync: new Date().toLocaleString('en-AU', { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' }),
         vehicle: vehicleData
       },
@@ -869,8 +894,8 @@ exports.submitChecklist = async (req, res, next) => {
     const { vehicleRef, trailerRef, isDraft, notes, passedCount, failedCount, naCount, totalItems, items } = req.body;
 
     const checklistData = {
-      driverId: driver.id,
-      companyId: driver.companyId || req.tenantId,
+      driver: { connect: { id: driver.id } },
+      company: { connect: { id: driver.companyId || req.tenantId } },
       vehicleRef: vehicleRef || 'N/A',
       trailerRef: trailerRef || 'N/A',
       date: new Date(),
@@ -895,9 +920,23 @@ exports.submitChecklist = async (req, res, next) => {
           data: checklistData
         });
       }
+      if (!isDraft && (failedCount || 0) > 0 && prisma.driverIncident) {
+        const failedLabels = Array.isArray(items?.create)
+          ? items.create.filter(it => it.status === 'FAIL').map(it => it.itemLabel).filter(Boolean)
+          : [];
+        await prisma.driverIncident.create({
+          data: {
+            driverId: driver.id,
+            incidentType: 'INCIDENT',
+            category: 'Pre-Start Inspection Defect',
+            description: `Vehicle ${vehicleRef || 'N/A'}: ${failedCount} failed item(s)${failedLabels.length ? ` (${failedLabels.join(', ')})` : ''}${notes ? ` - ${notes}` : ''}`,
+            status: 'UNDER_REVIEW'
+          }
+        }).catch(() => null);
+      }
     } catch (err) {
       console.error('DB ERROR:', err.message);
-      return sendError(res, ERROR_CODES.SERVER_ERROR, 'Failed to save checklist: ' + err.message);
+      return sendError(res, { code: ERROR_CODES.SERVER_ERROR, message: 'Failed to save checklist: ' + err.message }, 500);
     }
 
     return sendSuccess(res, { success: true, checklist: createdChecklist });
@@ -1021,20 +1060,53 @@ exports.createJobRequest = async (req, res, next) => {
     const driver = await resolveDriver(req);
     const { origin, destination, pickupAddress, deliveryAddress, pickupTime, deliveryTime, customer, reference, loadType, notes } = req.body;
 
-    if (driver && prisma.load) {
-      await prisma.load.create({
-        data: {
-          loadRef: reference || `LD-${Date.now().toString().slice(-4)}`,
-          type: loadType || 'General Freight',
-          status: 'DRAFT',
-          priority: 'NORMAL',
-          notes: notes || 'Driver requested load',
-          driverId: driver.id,
-          companyId: driver.companyId || req.tenantId || ''
-        }
-      }).catch(err => {
-        console.warn('Prisma create load catch:', err?.message);
-      });
+    if (!driver) {
+      return sendError(res, { code: ERROR_CODES.NOT_FOUND, message: 'Driver profile not found for this login. The load request was not submitted.' }, HTTP_STATUS.NOT_FOUND);
+    }
+    const reqCompanyId = driver.companyId || req.tenantId || null;
+    if (!reqCompanyId) {
+      return sendError(res, { code: ERROR_CODES.BAD_REQUEST, message: 'Your driver profile is not linked to a company. The load request was not submitted.' }, HTTP_STATUS.BAD_REQUEST);
+    }
+
+    // Keep everything the driver typed so Dispatch can see it on the draft load
+    const clip = (v) => String(v || '').trim().slice(0, 190);
+    const detailLines = [
+      `Driver load request${reference ? ` (driver ref: ${reference})` : ''}`,
+      (origin || destination) ? `Route: ${origin || '?'} -> ${destination || '?'}` : null,
+      pickupTime ? `Pickup time: ${pickupTime}` : null,
+      deliveryTime ? `Delivery time: ${deliveryTime}` : null,
+      customer ? `Customer: ${customer}` : null,
+      notes ? `Notes: ${notes}` : null
+    ].filter(Boolean).join('\n');
+
+    const stopsCreate = [];
+    const pickupAddr = clip(pickupAddress || origin);
+    const dropAddr = clip(deliveryAddress || destination);
+    if (pickupAddr) stopsCreate.push({ type: 'PICKUP', sequenceIndex: 0, address: pickupAddr });
+    if (dropAddr) stopsCreate.push({ type: 'DROPOFF', sequenceIndex: stopsCreate.length, address: dropAddr });
+
+    const buildData = (loadRef) => ({
+      loadRef,
+      type: loadType || 'General Freight',
+      status: 'DRAFT',
+      priority: 'NORMAL',
+      notes: detailLines || 'Driver requested load',
+      driverId: driver.id,
+      companyId: reqCompanyId,
+      ...(stopsCreate.length ? { stops: { create: stopsCreate } } : {})
+    });
+
+    let createdLoad;
+    const wantedRef = String(reference || '').trim();
+    try {
+      createdLoad = await prisma.load.create({ data: buildData(wantedRef || `LD-REQ-${Date.now()}`) });
+    } catch (err) {
+      // Reference already used by another load -> keep the request, use a generated reference
+      if (wantedRef && err && err.code === 'P2002') {
+        createdLoad = await prisma.load.create({ data: buildData(`LD-REQ-${Date.now()}`) });
+      } else {
+        throw err;
+      }
     }
 
     if (driver && prisma.driverActivity) {
@@ -1051,7 +1123,7 @@ exports.createJobRequest = async (req, res, next) => {
       }).catch(() => null);
     }
 
-    return sendSuccess(res, { success: true, message: 'Load request submitted to dispatch successfully.' }, HTTP_STATUS.CREATED);
+    return sendSuccess(res, { success: true, loadId: createdLoad.id, loadRef: createdLoad.loadRef, message: 'Load request submitted to dispatch successfully.' }, HTTP_STATUS.CREATED);
   } catch (error) {
     next(error);
   }
@@ -1492,7 +1564,7 @@ exports.scanVinCode = async (req, res, next) => {
     // Fix: use mode:'insensitive' + OR company-scope fallback so planning-board loads work
     const loadItem = await prisma.loadItem.findFirst({
       where: {
-        vin: { equals: normalizedVin, mode: 'insensitive' },
+        vin: { equals: normalizedVin },
         load: {
           OR: [
             { driverId: driver.id },
@@ -1868,8 +1940,9 @@ exports.confirmDeliveryPOD = async (req, res, next) => {
 
       const netPaidMinutes = Math.max(0, totalShiftMinutes - unpaidBreakMinutes);
       actualPaidHours = Math.round((netPaidMinutes / 60) * 100) / 100;
+      const isHourlyDriver = (driver.payType || '').toLowerCase().includes('hour');
       const hourlyRate = parseFloat(driver.payRate) || 0;
-      calculatedCredit = Math.round(actualPaidHours * hourlyRate * 100) / 100;
+      calculatedCredit = isHourlyDriver ? Math.round(actualPaidHours * hourlyRate * 100) / 100 : null;
 
       let updatedNotes = existingLoad?.notes || '';
       if (!updatedNotes.includes('[LOAD_DELIVERED_AT:')) {
@@ -3019,6 +3092,7 @@ exports.clockOut = async (req, res, next) => {
     }
 
     const { location } = req.body;
+    let shiftSummaryData = null;
 
     if (prisma.timesheet && prisma.timesheetEvent) {
       const today = new Date();
@@ -3453,7 +3527,9 @@ exports.getPayrollData = async (req, res, next) => {
 
     const liveGross = livePay?.grossEarnings || 0;
     const dbGross = latestPeriod ? (latestPeriod.grossEarnings || latestPeriod.basePay || 0) : 0;
-    const effectiveGross = Math.max(dbGross, liveGross);
+    // Single source of truth: the credited pay period (same numbers Company Admin sees).
+    // Live calculation is only shown while nothing has been credited yet.
+    const effectiveGross = dbGross > 0 ? dbGross : liveGross;
 
     // Deductions & Superannuation: only apply if explicitly enabled on driver, and never exceed gross
     let effectiveTax = 0;
@@ -3494,22 +3570,14 @@ exports.getPayrollData = async (req, res, next) => {
       pendingPaymentsAmount = Math.max(0, effectiveNetPay - totalNetPaid);
     }
 
+    // Show the live figures for an empty pay period, but never write them back on a read:
+    // saving here used to inflate the stored pay period so it no longer matched Company Admin.
     if (latestPeriod && effectiveGross > (latestPeriod.grossEarnings || 0)) {
       latestPeriod.grossEarnings = effectiveGross;
       latestPeriod.paygTax = effectiveTax;
       latestPeriod.superAmount = effectiveSuper;
       latestPeriod.totalDeductions = effectiveDed;
       latestPeriod.netPay = effectiveNetPay;
-      prisma.payPeriod.update({
-        where: { id: latestPeriod.id },
-        data: {
-          grossEarnings: effectiveGross,
-          paygTax: effectiveTax,
-          superAmount: effectiveSuper,
-          totalDeductions: effectiveDed,
-          netPay: effectiveNetPay
-        }
-      }).catch(() => null);
     }
 
     const pTypeStr = (driver.payType || '').toLowerCase();
@@ -3564,8 +3632,8 @@ exports.getPayrollData = async (req, res, next) => {
         paygTax: fmtMoney(effectiveTax),
         superannuation: fmtMoney(effectiveSuper),
         employerSuper: fmtMoney(effectiveSuper),
-        eligibleOteEarnings: fmtMoney(oteAmount),
-        superRate: `${superRate}%`,
+        eligibleOteEarnings: fmtMoney(latestPeriod?.oteEarnings ?? effectiveGross),
+        superRate: `${driver.superPercentage ?? 12}%`,
         payFrequency: latestPeriod?.frequency || driver.payFrequency || 'Fortnightly',
         nextPayment: {
           date: nextPayDateStr,
@@ -4141,7 +4209,6 @@ exports.getPickupItems = exports.getPickupLoad;
 exports.pickupItem = exports.updatePickupItemStatus;
 exports.getDeliveryItems = exports.getPickupLoad;
 exports.submitDeliveryPOD = exports.updatePickupItemStatus;
-exports.getTodayTimesheet = exports.getTimesheets;
 exports.getMyExpenses = exports.getExpenses;
 exports.createExpense = exports.addExpense;
 exports.getExpenseDetails = exports.getExpenses;
@@ -4160,9 +4227,7 @@ exports.createIncidentReport = exports.sendQuickMessage;
 exports.getTodayChecklist = exports.getChecklistContext;
 exports.getChecklistDetails = exports.getChecklistContext;
 exports.getPayrollSummary = exports.getPayrollData;
-exports.getPayrollHistory = exports.getPayrollData;
 exports.getPayrollDetails = exports.getPayrollData;
-exports.downloadPayslip = exports.getPayrollData;
 
 
 
@@ -4240,6 +4305,86 @@ exports.markAllNotificationsRead = async (req, res, next) => {
 
 
 exports.getPayroll = exports.getPayrollData;
+
+exports.getTodayTimesheet = async (req, res, next) => {
+  try {
+    const driver = await resolveDriver(req);
+    if (!driver) return sendError(res, { code: ERROR_CODES.NOT_FOUND, message: 'Driver profile not found' }, 404);
+
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+    const tomorrow = new Date(today.getTime() + 86400000);
+
+    const timesheet = await prisma.timesheet.findFirst({
+      where: {
+        driverId: driver.id,
+        date: { gte: today, lt: tomorrow }
+      },
+      include: { events: { orderBy: { timestamp: 'asc' } } },
+      orderBy: { createdAt: 'desc' }
+    });
+
+    return sendSuccess(res, { timesheet: timesheet || null });
+  } catch (error) {
+    next(error);
+  }
+};
+
+exports.getPayrollHistory = async (req, res, next) => {
+  try {
+    const driver = await resolveDriver(req);
+    if (!driver) return sendError(res, { code: ERROR_CODES.NOT_FOUND, message: 'Driver profile not found' }, 404);
+
+    const history = await prisma.payPeriod.findMany({
+      where: { driverId: driver.id },
+      orderBy: { periodStart: 'desc' },
+      take: 50
+    });
+
+    return sendSuccess(res, { history });
+  } catch (error) {
+    next(error);
+  }
+};
+
+exports.downloadPayslip = async (req, res, next) => {
+  try {
+    const driver = await resolveDriver(req);
+    if (!driver) return sendError(res, { code: ERROR_CODES.NOT_FOUND, message: 'Driver profile not found' }, 404);
+
+    const { id } = req.params;
+    const period = await prisma.payPeriod.findFirst({
+      where: { id, driverId: driver.id }
+    });
+
+    if (!period) {
+      return sendError(res, { code: ERROR_CODES.NOT_FOUND, message: 'Payslip not found' }, 404);
+    }
+
+    const driverName = `${driver.firstName || ''} ${driver.lastName || ''}`.trim() || driver.email || 'Driver';
+    const fmt = (n) => `$${Number(n || 0).toFixed(2)}`;
+    const html = `<!doctype html>
+<html><head><meta charset="utf-8"><title>Payslip - ${driverName}</title>
+<style>body{font-family:Arial,sans-serif;max-width:720px;margin:32px auto;color:#0f172a}h1{font-size:20px;margin-bottom:4px}.meta{color:#475569;font-size:13px;margin-bottom:20px}table{width:100%;border-collapse:collapse;margin-top:16px}th,td{border:1px solid #cbd5e1;padding:10px;text-align:left;font-size:14px}th{background:#f8fafc}.net{font-weight:bold;background:#ecfdf5}</style>
+</head><body>
+<h1>HERO Logistics — Driver Payslip</h1>
+<div class="meta">Driver: <strong>${driverName}</strong> | Period: ${new Date(period.periodStart).toLocaleDateString('en-AU')} – ${new Date(period.periodEnd).toLocaleDateString('en-AU')} | Status: ${period.status}</div>
+<table>
+  <tr><th>Description</th><th>Amount (AUD)</th></tr>
+  <tr><td>Gross Earnings</td><td>${fmt(period.grossEarnings)}</td></tr>
+  <tr><td>PAYG Tax Withheld</td><td>-${fmt(period.paygTax)}</td></tr>
+  <tr><td>Employer Superannuation</td><td>${fmt(period.superAmount)}</td></tr>
+  <tr class="net"><td>Net Pay</td><td>${fmt(period.netPay)}</td></tr>
+</table>
+<p class="meta" style="margin-top:20px">Bank: ${driver.bankName || '—'} | Account: ${driver.accountNumber || '—'}</p>
+</body></html>`;
+
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    return res.status(200).send(html);
+  } catch (error) {
+    next(error);
+  }
+};
 
 
 

@@ -2,6 +2,7 @@ const prisma = require('../utils/prismaClient');
 const { sendSuccess, sendList, sendError } = require('../utils/apiResponse');
 const { buildPrismaQuery, buildPaginationMeta } = require('../utils/queryBuilder');
 const { HTTP_STATUS, ERROR_CODES } = require('../config/constants');
+const { resolveCompanyId } = require('../middlewares/tenantResolver');
 
 exports.getAll = async (req, res, next) => {
   try {

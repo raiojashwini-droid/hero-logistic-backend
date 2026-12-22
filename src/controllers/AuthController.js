@@ -1,6 +1,7 @@
 const AuthService = require('../services/AuthService');
 const { sendSuccess, sendError } = require('../utils/apiResponse');
 const { HTTP_STATUS, ERROR_CODES } = require('../config/constants');
+const { JWT_SECRET } = require('../config/env');
 
 exports.login = async (req, res, next) => {
   try {
@@ -272,7 +273,6 @@ exports.impersonate = async (req, res, next) => {
     }).catch(err => console.warn('ImpersonationSession audit log warning:', err.message));
 
     // 4. Generate the impersonated accessToken
-    const SECRET = process.env.JWT_SECRET || 'fallback-secret-for-dev-only';
     const EXPIRES_IN = process.env.JWT_EXPIRES_IN || '15m';
     const isProd = process.env.NODE_ENV === 'production';
 
@@ -286,7 +286,7 @@ exports.impersonate = async (req, res, next) => {
         actorId,
         isImpersonating: true
       },
-      SECRET,
+      JWT_SECRET,
       { expiresIn: EXPIRES_IN }
     );
 
@@ -350,12 +350,11 @@ exports.exitImpersonate = async (req, res, next) => {
     }
 
     // Generate original Super Admin token
-    const SECRET = process.env.JWT_SECRET || 'fallback-secret-for-dev-only';
     const EXPIRES_IN = process.env.JWT_EXPIRES_IN || '15m';
 
     const accessToken = jwt.sign(
       { userId: actor.id, role: actor.role, tenantId: actor.companyId },
-      SECRET,
+      JWT_SECRET,
       { expiresIn: EXPIRES_IN }
     );
 

@@ -792,8 +792,11 @@ exports.convertToCompany = async (req, res, next) => {
       }, HTTP_STATUS.NOT_FOUND);
     }
 
-    // Default password for newly provisioned company admin
-    const passwordHash = await bcrypt.hash('123456', 10);
+    // Generate secure temporary password for newly provisioned company admin
+    const crypto = require('crypto');
+    const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789';
+    const temporaryPassword = Array.from(crypto.randomBytes(10)).map(b => chars[b % chars.length]).join('');
+    const passwordHash = await bcrypt.hash(temporaryPassword, 10);
 
     // Find the subscription plan
     let plan = await prisma.subscriptionPlan.findFirst({
@@ -874,7 +877,8 @@ exports.convertToCompany = async (req, res, next) => {
     return sendSuccess(res, {
       lead: updatedLead,
       company,
-      adminUser
+      adminUser,
+      temporaryPassword
     });
 
   } catch (error) {

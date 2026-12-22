@@ -75,11 +75,14 @@ exports.create = async (req, res, next) => {
       }
     }
 
-    // 2. Resolve effective conversationId
+    // 2. Resolve effective conversationId (tenant-scoped)
     let effectiveConvId = conversationId;
     if (!effectiveConvId) {
       let existingConv = await prisma.conversation.findFirst({
-        where: { title: recipientTitle }
+        where: {
+          title: recipientTitle,
+          ...(effectiveCompanyId ? { companyId: effectiveCompanyId } : {})
+        }
       });
       if (!existingConv) {
         existingConv = await prisma.conversation.create({

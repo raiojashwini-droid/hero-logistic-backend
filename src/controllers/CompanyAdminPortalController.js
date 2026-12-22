@@ -18,6 +18,57 @@ async function resolveRequiredCompanyId(req) {
 }
 
 /**
+ * Tenant isolation helper: true when the record belongs to a different company than the
+ * logged-in user's. SUPER_ADMIN without a company context is never restricted.
+ * Records with no companyId (old data) are left as before.
+ */
+function belongsToOtherCompany(req, record) {
+  if (!record) return false;
+  const companyId = resolveCompanyId(req);
+  if (!companyId) return false;
+  const recordCompanyId = record.companyId ?? record.tenantId ?? null;
+  return !!recordCompanyId && recordCompanyId !== companyId;
+}
+
+const firstCompany = (...ids) => ids.find(Boolean) || null;
+const OWNER_COMPANY = {
+  load: (id) => prisma.load.findFirst({ where: { OR: [{ id }, { loadRef: id }] }, select: { companyId: true } }).then(r => r?.companyId),
+  routeStop: (id) => prisma.routeStop.findUnique({ where: { id }, select: { load: { select: { companyId: true } } } }).then(r => r?.load?.companyId),
+  loadExpense: (id) => prisma.loadExpense.findUnique({ where: { id }, select: { companyId: true } }).then(r => r?.companyId),
+  asset: (id) => prisma.asset.findFirst({ where: { OR: [{ id }, { assetId: id }] }, select: { branch: { select: { companyId: true } } } }).then(r => r?.branch?.companyId),
+  lanePricingRule: (id) => prisma.lanePricingRule.findUnique({ where: { id }, select: { companyId: true } }).then(r => r?.companyId),
+  vehicleTypeRate: (id) => prisma.vehicleTypeRate.findUnique({ where: { id }, select: { companyId: true } }).then(r => r?.companyId),
+  payPeriod: (id) => prisma.payPeriod.findUnique({ where: { id }, select: { companyId: true } }).then(r => r?.companyId),
+  invoice: async (id) => {
+    const inv = await prisma.customerInvoice.findUnique({ where: { id }, select: { customer: { select: { companyId: true } }, load: { select: { companyId: true } } } });
+    if (inv) return firstCompany(inv.customer?.companyId, inv.load?.companyId);
+    const bill = await prisma.billingRecord.findUnique({ where: { id }, select: { companyId: true } });
+    return bill?.companyId;
+  },
+  document: (id) => prisma.document.findUnique({ where: { id }, select: {
+    load: { select: { companyId: true } }, driver: { select: { companyId: true } },
+    asset: { select: { branch: { select: { companyId: true } } } }, warehouse: { select: { branch: { select: { companyId: true } } } }
+  } }).then(r => r && firstCompany(r.load?.companyId, r.driver?.companyId, r.asset?.branch?.companyId, r.warehouse?.branch?.companyId)),
+  auditLog: (id) => prisma.auditLog.findUnique({ where: { id }, select: { companyId: true } }).then(r => r?.companyId),
+  preStartChecklist: (id) => prisma.preStartChecklist.findUnique({ where: { id }, select: { companyId: true } }).then(r => r?.companyId),
+  deliveryPOD: (id) => prisma.deliveryPOD.findUnique({ where: { id }, select: { load: { select: { companyId: true } } } }).then(r => r?.load?.companyId),
+  warehouse: (id) => prisma.warehouse.findUnique({ where: { id }, select: { branch: { select: { companyId: true } } } }).then(r => r?.branch?.companyId)
+};
+
+/**
+ * True when the record exists and belongs to another company. Missing records return false
+ * so each handler keeps its existing "not found" behaviour.
+ */
+async function isOtherCompanyRecord(req, type, id) {
+  if (!id || !resolveCompanyId(req)) return false;
+  const ownerCompanyId = await OWNER_COMPANY[type](String(id)).catch(() => null);
+  return belongsToOtherCompany(req, { companyId: ownerCompanyId });
+}
+
+const notFound = (res, what = 'Record') =>
+  sendError(res, { code: ERROR_CODES.NOT_FOUND, message: `${what} not found` }, HTTP_STATUS.NOT_FOUND);
+
+/**
  * Helper to find existing load by ID or loadRef, or auto-create if not present
  */
 async function resolveOrCreateLoad(id, req, allowCreate = true) {
@@ -44,6 +95,14 @@ async function resolveOrCreateLoad(id, req, allowCreate = true) {
         await prisma.load.update({ where: { id: target.id }, data: { companyId } }).catch(() => null);
         target.companyId = companyId;
       }
+    }
+
+    // Never hand out another company's load (tenant isolation)
+    if (belongsToOtherCompany(req, target)) {
+      if (!allowCreate) return null;
+      const err = new Error('Load not found');
+      err.statusCode = HTTP_STATUS.NOT_FOUND;
+      throw err;
     }
   }
 
@@ -257,10 +316,19 @@ exports.getLoads = async (req, res, next) => {
     const { where, skip, take, orderBy, currentPage, pageSize } = buildPrismaQuery(req.query);
     const tenantWhere = getTenantWhere(req);
     Object.assign(where, tenantWhere);
+    // Customer portal: a customer linked to a Customer record only sees its own loads
+    const scopedCustomerId = await require('../utils/customerScope').getCustomerScopeId(req);
+    if (scopedCustomerId) where.customerId = scopedCustomerId;
 
-    where.NOT = [
-      ...(Array.isArray(where.NOT) ? where.NOT : (where.NOT ? [where.NOT] : [])),
-      { draftId: { startsWith: 'AUTOSAVE_' } }
+    const nonAutosaveCondition = {
+      OR: [
+        { draftId: null },
+        { NOT: { draftId: { startsWith: 'AUTOSAVE_' } } }
+      ]
+    };
+    where.AND = [
+      ...(Array.isArray(where.AND) ? where.AND : (where.AND ? [where.AND] : [])),
+      nonAutosaveCondition
     ];
 
     const [data, total] = await Promise.all([
@@ -276,7 +344,7 @@ exports.getLoads = async (req, res, next) => {
       if (item.status === 'IN_TRANSIT') uiStatus = 'ACTIVE';
       if (item.status === 'DELIVERED') uiStatus = 'COMPLETED';
       const cleanNotes = (item.notes || '').replace(/\[(AGREED_RATE|DRIVER_PAY|SCHEDULE|PAYROLL_CREDITED):[^\]]+\]/g, '').trim();
-      return { ...item, status: uiStatus, notes: cleanNotes };
+      return { ...item, status: uiStatus, dbStatus: item.status, notes: cleanNotes }; // dbStatus = real DB status (DELIVERED vs COMPLETED)
     });
 
     const meta = buildPaginationMeta(total, currentPage, pageSize, req.query.sort);
@@ -293,6 +361,9 @@ exports.createLoad = async (req, res, next) => {
     const { stops, items, billedCustomerIds, ...rawPayload } = req.body;
     const payload = { ...rawPayload };
     payload.companyId = companyId;
+    // Customer portal: a linked customer can only book loads for itself
+    const scopedCustomerId = await require('../utils/customerScope').getCustomerScopeId(req);
+    if (scopedCustomerId) payload.customerId = scopedCustomerId;
 
     // Strip IDs to allow Prisma auto-generation
     delete payload.id;
@@ -357,7 +428,7 @@ exports.createLoad = async (req, res, next) => {
       delete payload.customer;
     }
 
-    // Resolve Driver
+    // Resolve Driver (strictly scoped to companyId)
     if (payload.driver && !payload.driverId) {
       if (typeof payload.driver === 'string') {
         const foundDriver = await prisma.driver.findFirst({
@@ -365,24 +436,49 @@ exports.createLoad = async (req, res, next) => {
             OR: [
               { id: payload.driver },
               { user: { name: { contains: payload.driver } } }
-            ]
+            ],
+            ...(companyId && { companyId })
           }
         });
-        if (foundDriver) payload.driverId = foundDriver.id;
+        if (!foundDriver) {
+          return sendError(res, { code: ERROR_CODES.VALIDATION_ERROR, message: 'Selected driver/truck/customer does not belong to your company.' }, HTTP_STATUS.BAD_REQUEST);
+        }
+        payload.driverId = foundDriver.id;
       } else if (payload.driver?.id) {
         payload.driverId = payload.driver.id;
       }
     }
     delete payload.driver;
 
-    // Resolve Vehicle / Truck
+    // Resolve Vehicle / Truck (strictly scoped to companyId)
     if (payload.vehicleId && !payload.truckId) {
       const foundTruck = await prisma.vehicle.findFirst({
-        where: { OR: [{ id: payload.vehicleId }, { rego: payload.vehicleId }] }
+        where: {
+          OR: [{ id: payload.vehicleId }, { rego: payload.vehicleId }],
+          ...(companyId && { companyId })
+        }
       });
-      if (foundTruck) payload.truckId = foundTruck.id;
+      if (!foundTruck) {
+        return sendError(res, { code: ERROR_CODES.VALIDATION_ERROR, message: 'Selected driver/truck/customer does not belong to your company.' }, HTTP_STATUS.BAD_REQUEST);
+      }
+      payload.truckId = foundTruck.id;
     }
     delete payload.vehicleId;
+
+    // Strict tenant validation for all relation IDs before saving
+    const { validateLoadRelationTenancy } = require('../utils/tenantRelationValidator');
+    const relCheck = await validateLoadRelationTenancy({
+      companyId,
+      customerId: payload.customerId,
+      driverId: payload.driverId,
+      truckId: payload.truckId,
+      trailerId: payload.trailerId,
+      billedCustomerIds: Array.isArray(billedCustomerIds) ? billedCustomerIds : payload.billedCustomerIds,
+      items
+    });
+    if (!relCheck.valid) {
+      return sendError(res, { code: ERROR_CODES.VALIDATION_ERROR, message: relCheck.message }, HTTP_STATUS.BAD_REQUEST);
+    }
 
     // Extract and preserve financial metadata
     const agreedRate = payload.rate || payload.price || payload.revenue || payload.customerRate || null;
@@ -391,7 +487,7 @@ exports.createLoad = async (req, res, next) => {
 
     if (payload.driverId) {
       try {
-        assignedDriver = await prisma.driver.findUnique({ where: { id: payload.driverId } });
+        assignedDriver = await prisma.driver.findFirst({ where: { id: payload.driverId, ...(companyId && { companyId }) } });
         if (assignedDriver && !agreedDriverPay) {
           const rawType = (assignedDriver.payType || '').toLowerCase();
           if (!rawType.includes('hour')) {
@@ -586,6 +682,17 @@ exports.createLoad = async (req, res, next) => {
       }).catch(() => {});
     }
 
+    if (data.driverId) {
+      prisma.notification.create({
+        data: {
+          driverId: data.driverId,
+          type: 'DISPATCH',
+          title: 'New Load Assigned',
+          message: `Load ${data.loadRef || data.id} has been assigned to you.`
+        }
+      }).catch(() => {});
+    }
+
     return sendSuccess(res, data, HTTP_STATUS.CREATED);
   } catch (error) { next(error); }
 };
@@ -597,8 +704,17 @@ exports.updateLoad = async (req, res, next) => {
     if (!targetLoad) {
       return sendError(res, { code: ERROR_CODES.NOT_FOUND, message: `Load ${id} not found` }, HTTP_STATUS.NOT_FOUND);
     }
+    // Customer portal: a linked customer can only edit its own loads, and cannot move them to another customer
+    const scopedCustomerId = await require('../utils/customerScope').getCustomerScopeId(req);
+    if (scopedCustomerId && targetLoad.customerId !== scopedCustomerId) {
+      return sendError(res, { code: ERROR_CODES.NOT_FOUND, message: `Load ${id} not found` }, HTTP_STATUS.NOT_FOUND);
+    }
 
     const payload = { ...req.body };
+    if (scopedCustomerId) {
+      delete payload.customerId;
+      delete payload.billedCustomerIds;
+    }
     if (payload.status) payload.status = sanitizeLoadStatus(payload.status);
     if (payload.priority) {
       const sanitized = sanitizeLoadPriority(payload.priority);
@@ -662,6 +778,21 @@ exports.updateLoad = async (req, res, next) => {
     if ('trailerId' in payload) payload.trailerId = payload.trailerId && payload.trailerId.length > 5 ? payload.trailerId : null;
     if ('branchId' in payload) payload.branchId = payload.branchId && payload.branchId.length > 5 ? payload.branchId : null;
 
+    // Strict tenant validation on update
+    const { validateLoadRelationTenancy } = require('../utils/tenantRelationValidator');
+    const updateCompanyId = targetLoad.companyId || resolveCompanyId(req);
+    const updateRelCheck = await validateLoadRelationTenancy({
+      companyId: updateCompanyId,
+      customerId: payload.customerId,
+      driverId: payload.driverId,
+      truckId: payload.truckId,
+      trailerId: payload.trailerId,
+      items
+    });
+    if (!updateRelCheck.valid) {
+      return sendError(res, { code: ERROR_CODES.VALIDATION_ERROR, message: updateRelCheck.message }, HTTP_STATUS.BAD_REQUEST);
+    }
+
     // Auto-calculate or update DRIVER_PAY tag in notes
     const effectiveDriverId = payload.driverId || targetLoad.driverId;
     let computedDriverPay = newDriverPay;
@@ -669,7 +800,7 @@ exports.updateLoad = async (req, res, next) => {
     if (!computedDriverPay && effectiveDriverId) {
       try {
         const { calculateDriverPayForLoad } = require('../utils/driverPayCalculator');
-        const assignedDriver = await prisma.driver.findUnique({ where: { id: effectiveDriverId } });
+        const assignedDriver = await prisma.driver.findFirst({ where: { id: effectiveDriverId, ...(updateCompanyId && { companyId: updateCompanyId }) } });
         if (assignedDriver) {
           const loadForCalc = { ...targetLoad, ...payload, stops: stops || targetLoad.stops };
           const calc = calculateDriverPayForLoad({ driver: assignedDriver, load: loadForCalc });
@@ -685,6 +816,8 @@ exports.updateLoad = async (req, res, next) => {
       payload.notes = String(payload.notes || targetLoad.notes)
         .replace(/\[(AGREED_RATE|DRIVER_PAY|SCHEDULE|PAYROLL_CREDITED):[^\]]+\]/g, '')
         .trim();
+      // ...but keep the payroll-credited marker so an edit never causes the driver to be paid twice
+      payload.notes = require('../utils/loadNotesTags').keepPayrollCreditTag(payload.notes, targetLoad.notes);
     }
 
     // Maintain driverPayConfig in pricingSnapshot
@@ -1126,6 +1259,7 @@ exports.syncUncreditedDeliveredLoads = async (companyId = null) => {
 };
 
 exports.autoCreditDriverPayroll = async (loadId, driverId, companyId = null, customCredit = null) => {
+  let claimed = false;
   try {
     if (!loadId || !driverId) return null;
 
@@ -1139,9 +1273,19 @@ exports.autoCreditDriverPayroll = async (loadId, driverId, companyId = null, cus
     const targetCompanyId = companyId || driver.companyId || load.companyId || 'default';
 
     // Idempotency check: check if load notes indicate payroll credit already processed
-    if (load.notes && load.notes.includes(`[PAYROLL_CREDITED:${loadId}]`)) {
+    const creditTag = `[PAYROLL_CREDITED:${loadId}]`;
+    if (load.notes && load.notes.includes(creditTag)) {
       return null;
     }
+
+    // Claim the load atomically BEFORE crediting, so two events arriving together
+    // (e.g. POD + status change) can never pay the driver twice for the same load.
+    const claim = await prisma.load.updateMany({
+      where: { id: loadId, OR: [{ notes: null }, { NOT: { notes: { contains: creditTag } } }] },
+      data: { notes: `${load.notes || ''} ${creditTag}`.trim() }
+    });
+    if (!claim || claim.count === 0) return null;
+    claimed = true;
 
     // 3. Determine Trip Pay Credit Amount
     let tripCredit = customCredit ? parseFloat(customCredit) : 0;
@@ -1265,7 +1409,10 @@ exports.autoCreditDriverPayroll = async (loadId, driverId, companyId = null, cus
       }).catch(() => null);
     }
 
-    if (!payPeriod) return null;
+    if (!payPeriod) {
+      await releasePayrollClaim(loadId);
+      return null;
+    }
 
     // 5. Update Earnings & Recalculate according to Driver PayType
     const pType = (driver.payType || '').toLowerCase();
@@ -1307,19 +1454,27 @@ exports.autoCreditDriverPayroll = async (loadId, driverId, companyId = null, cus
       }
     });
 
-    // 7. Mark Load notes as credited for idempotency
-    const updatedNotes = `${load.notes || ''} [PAYROLL_CREDITED:${loadId}]`.trim();
-    await prisma.load.update({
-      where: { id: loadId },
-      data: { notes: updatedNotes }
-    }).catch(() => null);
-
+    // 7. Load notes were already marked as credited by the claim above
+    claimed = false;
     return updatedPayPeriod;
   } catch (err) {
     console.error('Error in autoCreditDriverPayroll:', err?.message);
+    if (claimed) await releasePayrollClaim(loadId);
     return null;
   }
 };
+
+// Undo a payroll claim when crediting failed, so the load can be credited on the next sync.
+async function releasePayrollClaim(loadId) {
+  try {
+    const current = await prisma.load.findUnique({ where: { id: loadId }, select: { notes: true } });
+    if (!current?.notes) return;
+    const notes = current.notes.split(`[PAYROLL_CREDITED:${loadId}]`).join('').replace(/\s{2,}/g, ' ').trim();
+    await prisma.load.update({ where: { id: loadId }, data: { notes } });
+  } catch (e) {
+    console.warn('releasePayrollClaim:', e?.message);
+  }
+}
 
 exports.createLoadInvoice = async (req, res, next) => {
   try {
@@ -1648,8 +1803,8 @@ exports.createDriver = async (req, res, next) => {
         where: {
           OR: [
             { id: rawMgr },
-            { name: { equals: rawMgr, mode: 'insensitive' } },
-            { email: { equals: rawMgr, mode: 'insensitive' } }
+            { name: { equals: rawMgr } },
+            { email: { equals: rawMgr } }
           ],
           ...(effectiveCompanyId ? { companyId: effectiveCompanyId } : {})
         }
@@ -1733,13 +1888,21 @@ exports.createDriver = async (req, res, next) => {
       }
     }
 
+    let generatedTempPassword = null;
     if (driverData.email) {
       try {
         const bcrypt = require('bcryptjs');
+        const crypto = require('crypto');
         const cleanDrvEmail = driverData.email.toLowerCase().trim();
         let linkedUser = await prisma.user.findFirst({ where: { email: cleanDrvEmail } });
         if (!linkedUser) {
-          const rawPass = payload.password || payload.Password || '123456';
+          let rawPass = payload.password || payload.Password;
+          if (!rawPass) {
+            const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789';
+            const bytes = crypto.randomBytes(10);
+            rawPass = Array.from(bytes).map(b => chars[b % chars.length]).join('');
+            generatedTempPassword = rawPass;
+          }
           const passHash = await bcrypt.hash(rawPass, 10);
           linkedUser = await prisma.user.create({
             data: {
@@ -1761,7 +1924,7 @@ exports.createDriver = async (req, res, next) => {
     }
 
     const data = await prisma.driver.create({ data: driverData, include: { branch: true } });
-    return sendSuccess(res, data, HTTP_STATUS.CREATED);
+    return sendSuccess(res, generatedTempPassword ? { ...data, temporaryPassword: generatedTempPassword } : data, HTTP_STATUS.CREATED);
   } catch (error) { next(error); }
 };
 
@@ -2229,6 +2392,7 @@ exports.createAsset = async (req, res, next) => {
 
 exports.updateAsset = async (req, res, next) => {
   try {
+    if (await isOtherCompanyRecord(req, 'asset', req.params.id)) return notFound(res, 'Asset');
     const { id } = req.params;
     const payload = { ...req.body };
 
@@ -2301,6 +2465,7 @@ exports.updateAsset = async (req, res, next) => {
 
 exports.deleteAsset = async (req, res, next) => {
   try {
+    if (await isOtherCompanyRecord(req, 'asset', req.params.id)) return notFound(res, 'Asset');
     const { id } = req.params;
     const targetAsset = await prisma.asset.findFirst({
       where: { OR: [{ id }, { assetId: id }] }
@@ -2346,6 +2511,7 @@ exports.exportAssets = async (req, res, next) => {
 
 exports.getAssetById = async (req, res, next) => {
   try {
+    if (await isOtherCompanyRecord(req, 'asset', req.params.id)) return notFound(res, 'Asset');
     const { id } = req.params;
     const targetAsset = await prisma.asset.findFirst({
       where: { OR: [{ id }, { assetId: id }] },
@@ -2440,6 +2606,7 @@ exports.getAssetById = async (req, res, next) => {
 
 exports.createAssetAssignment = async (req, res, next) => {
   try {
+    if (await isOtherCompanyRecord(req, 'asset', req.params.id)) return notFound(res, 'Asset');
     const { id } = req.params;
     const { assignedTo, purpose, branchLocation } = req.body;
 
@@ -2468,6 +2635,7 @@ exports.createAssetAssignment = async (req, res, next) => {
 
 exports.createAssetMaintenance = async (req, res, next) => {
   try {
+    if (await isOtherCompanyRecord(req, 'asset', req.params.id)) return notFound(res, 'Asset');
     const { id } = req.params;
     const { serviceType, provider, date, description, cost } = req.body;
 
@@ -2497,6 +2665,7 @@ exports.createAssetMaintenance = async (req, res, next) => {
 
 exports.createAssetDocument = async (req, res, next) => {
   try {
+    if (await isOtherCompanyRecord(req, 'asset', req.params.id)) return notFound(res, 'Asset');
     const { id } = req.params;
     const { documentName, category } = req.body;
 
@@ -2523,44 +2692,8 @@ exports.createAssetDocument = async (req, res, next) => {
 
 
 // ----------------------------------------------------------------------
-// 8. WAREHOUSE MENU
+// 8. WAREHOUSE MENU (duplicate stubs removed; primary implementations below)
 // ----------------------------------------------------------------------
-exports.getWarehouses = async (req, res, next) => {
-  try {
-    const companyId = await resolveCompanyId(req);
-    const { where, skip, take, orderBy, currentPage, pageSize } = buildPrismaQuery(req.query);
-    if (companyId) {
-      where.branch = { companyId };
-    } else {
-      return sendList(res, [], buildPaginationMeta(0, currentPage || 1, pageSize || 10, req.query?.sort));
-    }
-
-    const [data, total] = await Promise.all([
-      prisma.warehouse.findMany({ where, skip, take, orderBy, include: { branch: true, manager: true, loadLanes: true, stagingAreas: true } }),
-      prisma.warehouse.count({ where })
-    ]);
-    return sendList(res, data, buildPaginationMeta(total, currentPage, pageSize, req.query.sort));
-  } catch (error) { next(error); }
-};
-
-exports.createWarehouse = async (req, res, next) => {
-  try {
-    const companyId = await resolveCompanyId(req);
-    const payload = { ...req.body };
-
-    if (companyId && payload.branchId) {
-      const branchObj = await prisma.branch.findFirst({
-        where: { id: payload.branchId, companyId }
-      });
-      if (!branchObj) {
-        return sendError(res, { code: ERROR_CODES.NOT_FOUND, message: 'Branch not found in this company context' }, HTTP_STATUS.NOT_FOUND);
-      }
-    }
-
-    const data = await prisma.warehouse.create({ data: payload, include: { branch: true } });
-    return sendSuccess(res, data, HTTP_STATUS.CREATED);
-  } catch (error) { next(error); }
-};
 
 // ----------------------------------------------------------------------
 // 9. PRICING & RATE MATRIX MENU  
@@ -2649,6 +2782,7 @@ exports.createLanePricing = async (req, res, next) => {
 
 exports.updateLanePricing = async (req, res, next) => {
   try {
+    if (await isOtherCompanyRecord(req, 'lanePricingRule', req.params.id)) return notFound(res, 'Lane pricing rule');
     const { id } = req.params;
     const { origin, destination, minCharge, baseLinehaulRate, perKmRate, fuelSurcharge, status } = req.body;
     const updateData = {};
@@ -2666,6 +2800,7 @@ exports.updateLanePricing = async (req, res, next) => {
 
 exports.deleteLanePricing = async (req, res, next) => {
   try {
+    if (await isOtherCompanyRecord(req, 'lanePricingRule', req.params.id)) return notFound(res, 'Lane pricing rule');
     const { id } = req.params;
     await prisma.lanePricingRule.delete({ where: { id } });
     return sendSuccess(res, { message: 'Lane pricing rule deleted' });
@@ -2728,6 +2863,7 @@ exports.createVehicleRate = async (req, res, next) => {
 
 exports.updateVehicleRate = async (req, res, next) => {
   try {
+    if (await isOtherCompanyRecord(req, 'vehicleTypeRate', req.params.id)) return notFound(res, 'Vehicle rate');
     const { id } = req.params;
     const { vehicleType, capacity, hourlyRate, perKmRate, minHours, status } = req.body;
     const updateData = {};
@@ -2859,9 +2995,14 @@ exports.getPayroll = async (req, res, next) => {
       const calc = await calculateDriverPay({ driver: d, startDate: periodStart, endDate: periodEnd, companyId });
       let gross = calc ? (calc.grossEarnings || calc.loadAllowance || calc.basePay || 0) : 0;
 
-      let existing = payPeriods.find(p => p.driverId === d.id);
+      // Same pay period the driver portal shows (latest by period start)
+      let existing = payPeriods
+        .filter(p => p.driverId === d.id)
+        .sort((a, b) => new Date(b.periodStart || 0) - new Date(a.periodStart || 0))[0];
       if (existing) {
-        if (gross > 0) {
+        // Credited amounts are the single source of truth (same as the driver portal);
+        // the live estimate is only shown while nothing has been credited yet.
+        if (gross > 0 && !((existing.grossEarnings || 0) > 0)) {
           existing.grossEarnings = gross;
           existing.netPay = gross;
           existing.loadAllowance = gross;
@@ -3100,9 +3241,14 @@ exports.getDriverPayBreakdown = async (req, res, next) => {
       const calc = await calculateDriverPay({ driver: d, startDate: periodStart, endDate: periodEnd, companyId });
       let gross = calc ? (calc.grossEarnings || calc.loadAllowance || calc.basePay || 0) : 0;
 
-      let existing = payPeriods.find(p => p.driverId === d.id);
+      // Same pay period the driver portal shows (latest by period start)
+      let existing = payPeriods
+        .filter(p => p.driverId === d.id)
+        .sort((a, b) => new Date(b.periodStart || 0) - new Date(a.periodStart || 0))[0];
       if (existing) {
-        if (gross > 0) {
+        // Credited amounts are the single source of truth (same as the driver portal);
+        // the live estimate is only shown while nothing has been credited yet.
+        if (gross > 0 && !((existing.grossEarnings || 0) > 0)) {
           const isH = (d.payType || '').toLowerCase().includes('hour');
           existing.grossEarnings = gross;
           existing.netPay = calc?.netPay || gross;
@@ -3153,174 +3299,7 @@ exports.getDriverPayBreakdown = async (req, res, next) => {
   } catch (error) { next(error); }
 };
 
-// ----------------------------------------------------------------------
-// 10.1 DRIVER LOAD SCHEDULES / ROUTE RATES — Full CRUD
-// ----------------------------------------------------------------------
-exports.getDriverLoadSchedule = async (req, res, next) => {
-  try {
-    const companyId = resolveCompanyId(req);
-    const drivers = await prisma.driver.findMany({
-      where: companyId ? { OR: [{ companyId }, { company: { id: companyId } }] } : {},
-      select: { id: true, firstName: true, lastName: true, loadPaySchedule: true, licenseClass: true }
-    });
-
-    const schedulesMap = new Map();
-    for (const d of drivers) {
-      if (d.loadPaySchedule) {
-        try {
-          const parsed = typeof d.loadPaySchedule === 'string' ? JSON.parse(d.loadPaySchedule) : d.loadPaySchedule;
-          if (Array.isArray(parsed)) {
-            for (const item of parsed) {
-              const orig = (item.origin || item.pickupLocation || '').trim();
-              const dest = (item.destination || item.deliveryLocation || '').trim();
-              const rate = parseFloat(item.rate || item.amount || 0);
-              const title = item.title || (orig && dest ? `${orig} to ${dest}` : item.name || 'Route Rate');
-              const key = item.id || `${orig}-${dest}-${rate}`;
-
-              if (!schedulesMap.has(key)) {
-                schedulesMap.set(key, {
-                  id: item.id || `rt-${Math.floor(100000 + Math.random() * 900000)}`,
-                  title,
-                  origin: orig || 'Sydney',
-                  destination: dest || 'Melbourne',
-                  rate,
-                  licenseClass: item.licenseClass || d.licenseClass || 'All Classes',
-                  status: item.status || 'Active',
-                  notes: item.notes || ''
-                });
-              }
-            }
-          }
-        } catch (e) {}
-      }
-    }
-
-    const schedules = Array.from(schedulesMap.values());
-    const totalCount = schedules.length;
-    const activeCount = schedules.filter(s => s.status === 'Active' || s.status === 'ACTIVE').length;
-    const avgRate = totalCount > 0 ? Math.round((schedules.reduce((acc, s) => acc + (s.rate || 0), 0) / totalCount) * 100) / 100 : 0;
-
-    return sendSuccess(res, {
-      schedules,
-      stats: { totalCount, activeCount, avgRate }
-    });
-  } catch (error) { next(error); }
-};
-
-exports.createDriverLoadSchedule = async (req, res, next) => {
-  try {
-    const companyId = resolveCompanyId(req);
-    const { id, title, origin, destination, rate, licenseClass, status, notes } = req.body;
-
-    const newSchedule = {
-      id: id || `rt-${Date.now()}`,
-      title: title || `${origin || ''} to ${destination || ''}`.trim(),
-      origin: (origin || '').trim(),
-      destination: (destination || '').trim(),
-      rate: parseFloat(rate) || 0,
-      licenseClass: licenseClass || 'All Classes',
-      status: status || 'Active',
-      notes: notes || ''
-    };
-
-    const drivers = await prisma.driver.findMany({
-      where: companyId ? { OR: [{ companyId }, { company: { id: companyId } }] } : {}
-    });
-
-    for (const d of drivers) {
-      let existingSched = [];
-      if (d.loadPaySchedule) {
-        try {
-          existingSched = typeof d.loadPaySchedule === 'string' ? JSON.parse(d.loadPaySchedule) : d.loadPaySchedule;
-          if (!Array.isArray(existingSched)) existingSched = [];
-        } catch (e) {}
-      }
-      const idx = existingSched.findIndex(s => s.id === newSchedule.id || (s.origin === newSchedule.origin && s.destination === newSchedule.destination));
-      if (idx >= 0) {
-        existingSched[idx] = newSchedule;
-      } else {
-        existingSched.push(newSchedule);
-      }
-      await prisma.driver.update({
-        where: { id: d.id },
-        data: { loadPaySchedule: JSON.stringify(existingSched) }
-      }).catch(() => null);
-    }
-
-    return sendSuccess(res, newSchedule, HTTP_STATUS.CREATED);
-  } catch (error) { next(error); }
-};
-
-exports.updateDriverLoadSchedule = async (req, res, next) => {
-  try {
-    const companyId = resolveCompanyId(req);
-    const { id } = req.params;
-    const { title, origin, destination, rate, licenseClass, status, notes } = req.body;
-
-    const updatedSchedule = {
-      id,
-      title: title || `${origin || ''} to ${destination || ''}`.trim(),
-      origin: (origin || '').trim(),
-      destination: (destination || '').trim(),
-      rate: parseFloat(rate) || 0,
-      licenseClass: licenseClass || 'All Classes',
-      status: status || 'Active',
-      notes: notes || ''
-    };
-
-    const drivers = await prisma.driver.findMany({
-      where: companyId ? { OR: [{ companyId }, { company: { id: companyId } }] } : {}
-    });
-
-    for (const d of drivers) {
-      if (d.loadPaySchedule) {
-        try {
-          let existingSched = typeof d.loadPaySchedule === 'string' ? JSON.parse(d.loadPaySchedule) : d.loadPaySchedule;
-          if (Array.isArray(existingSched)) {
-            const idx = existingSched.findIndex(s => s.id === id || (s.origin === updatedSchedule.origin && s.destination === updatedSchedule.destination));
-            if (idx >= 0) {
-              existingSched[idx] = { ...existingSched[idx], ...updatedSchedule };
-              await prisma.driver.update({
-                where: { id: d.id },
-                data: { loadPaySchedule: JSON.stringify(existingSched) }
-              }).catch(() => null);
-            }
-          }
-        } catch (e) {}
-      }
-    }
-
-    return sendSuccess(res, updatedSchedule);
-  } catch (error) { next(error); }
-};
-
-exports.deleteDriverLoadSchedule = async (req, res, next) => {
-  try {
-    const companyId = resolveCompanyId(req);
-    const { id } = req.params;
-
-    const drivers = await prisma.driver.findMany({
-      where: companyId ? { OR: [{ companyId }, { company: { id: companyId } }] } : {}
-    });
-
-    for (const d of drivers) {
-      if (d.loadPaySchedule) {
-        try {
-          let existingSched = typeof d.loadPaySchedule === 'string' ? JSON.parse(d.loadPaySchedule) : d.loadPaySchedule;
-          if (Array.isArray(existingSched)) {
-            const filtered = existingSched.filter(s => s.id !== id);
-            await prisma.driver.update({
-              where: { id: d.id },
-              data: { loadPaySchedule: JSON.stringify(filtered) }
-            }).catch(() => null);
-          }
-        } catch (e) {}
-      }
-    }
-
-    return sendSuccess(res, { message: 'Route schedule deleted successfully', id });
-  } catch (error) { next(error); }
-};
+// Duplicate driver load schedule functions removed (kept 10b implementations below)
 
 /**
  * GET /company-admin/payroll/timesheets
@@ -3382,6 +3361,7 @@ exports.exportPayroll = async (req, res, next) => {
  */
 exports.updatePayrollRunStatus = async (req, res, next) => {
   try {
+    if (await isOtherCompanyRecord(req, 'payPeriod', req.params.id)) return notFound(res, 'Payroll run');
     const { id } = req.params;
     const { status } = req.body;
     if (!status) {
@@ -3695,11 +3675,15 @@ exports.createInvoice = async (req, res, next) => {
  */
 exports.updateInvoiceStatus = async (req, res, next) => {
   try {
+    if (await isOtherCompanyRecord(req, 'invoice', req.params.id)) return notFound(res, 'Invoice');
     const { id } = req.params;
     const { status } = req.body;
     if (!status) return sendError(res, { code: ERROR_CODES.VALIDATION_ERROR, message: 'status required' }, HTTP_STATUS.BAD_REQUEST);
 
     const inv = await prisma.customerInvoice.findUnique({ where: { id } });
+    // Customer portal: a linked customer can only act on its own invoices
+    const scopedCustomerId = await require('../utils/customerScope').getCustomerScopeId(req);
+    if (scopedCustomerId && (!inv || inv.customerId !== scopedCustomerId)) return notFound(res, 'Invoice');
     if (inv) {
       const updated = await prisma.customerInvoice.update({ where: { id }, data: { status: status.toUpperCase() }, include: { customer: { select: { name: true } } } });
       return sendSuccess(res, updated);
@@ -3718,6 +3702,7 @@ exports.updateInvoiceStatus = async (req, res, next) => {
  */
 exports.deleteInvoice = async (req, res, next) => {
   try {
+    if (await isOtherCompanyRecord(req, 'invoice', req.params.id)) return notFound(res, 'Invoice');
     const { id } = req.params;
     const inv = await prisma.customerInvoice.findUnique({ where: { id } });
     if (inv) { await prisma.customerInvoice.delete({ where: { id } }); return sendSuccess(res, { message: 'Deleted', id }); }
@@ -3886,193 +3871,7 @@ exports.getDocuments = async (req, res, next) => {
   } catch (error) { next(error); }
 };
 
-/**
- * GET /company-admin/documents/stats
- * Returns category counts for KPI cards
- */
-exports.getDocumentStats = async (req, res, next) => {
-  try {
-    const companyId = await resolveCompanyId(req);
-    const baseWhere = {};
-    if (companyId) {
-      baseWhere.OR = [
-        { load: { companyId } },
-        { driver: { companyId } },
-        { vehicle: { companyId } },
-        { AND: [{ loadId: null }, { driverId: null }, { vehicleId: null }] }
-      ];
-    }
-
-    const DRIVER_TYPES = ['Driver Documents', 'Dangerous Goods Certificate', 'Heavy Vehicle Driver License', 'Driver Medical Certificate', 'Forklift License', 'Fatigue Management Certificate'];
-
-    const [company, driver, vehicle, customer, total] = await Promise.all([
-      prisma.document.count({
-        where: {
-          AND: [
-            baseWhere,
-            {
-              OR: [
-                { type: 'Company Documents' },
-                {
-                  AND: [
-                    { driverId: null },
-                    { vehicleId: null },
-                    { loadId: null },
-                    { assetId: null },
-                    { type: { notIn: [...DRIVER_TYPES, 'Vehicle Documents', 'Customer Documents'] } }
-                  ]
-                }
-              ]
-            }
-          ]
-        }
-      }),
-      prisma.document.count({
-        where: {
-          AND: [
-            baseWhere,
-            {
-              OR: [
-                { type: { in: DRIVER_TYPES } },
-                { driverId: { not: null } }
-              ]
-            }
-          ]
-        }
-      }),
-      prisma.document.count({
-        where: {
-          AND: [
-            baseWhere,
-            {
-              OR: [
-                { type: 'Vehicle Documents' },
-                { vehicleId: { not: null } },
-                { assetId: { not: null } }
-              ]
-            }
-          ]
-        }
-      }),
-      prisma.document.count({
-        where: {
-          AND: [
-            baseWhere,
-            {
-              OR: [
-                { type: 'Customer Documents' },
-                { loadId: { not: null } }
-              ]
-            }
-          ]
-        }
-      }),
-      prisma.document.count({ where: baseWhere })
-    ]);
-
-    return sendSuccess(res, {
-      total,
-      byCategory: {
-        'Company Documents': company,
-        'Driver Documents': driver,
-        'Vehicle Documents': vehicle,
-        'Customer Documents': customer
-      }
-    });
-  } catch (error) { next(error); }
-};
-
-/**
- * POST /company-admin/documents
- * Upload / create a document record in the vault
- */
-exports.createDocument = async (req, res, next) => {
-  try {
-    const { title, category, entity, driverId, vehicleId, loadId, assetId, warehouseId, expiryDate } = req.body;
-
-    if (!title || !category) {
-      return sendError(res, { code: ERROR_CODES.VALIDATION_ERROR, message: 'title and category are required' }, HTTP_STATUS.BAD_REQUEST);
-    }
-
-    // Store title embedded in fileUrl as a human-readable virtual path
-    // Real file upload would replace this with actual S3/cloud URL
-    const fileUrl = `documents/${category.replace(/\s+/g, '_')}/${Date.now()}_${title.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
-
-    const data = await prisma.document.create({
-      data: {
-        id: require('crypto').randomUUID(),
-        type: category,
-        fileUrl,
-        expiryDate: expiryDate ? new Date(expiryDate) : null,
-        driverId: driverId || null,
-        vehicleId: vehicleId || null,
-        loadId: loadId || null,
-        assetId: assetId || null,
-        warehouseId: warehouseId || null
-      },
-      include: {
-        driver: { select: { id: true, firstName: true, lastName: true } },
-        vehicle: { select: { id: true, rego: true } }
-      }
-    });
-
-    return sendSuccess(res, {
-      ...data,
-      displayName: title,
-      category: data.type,
-      associatedEntity: entity || 'Company Wide',
-      status: 'Active'
-    }, HTTP_STATUS.CREATED);
-  } catch (error) { next(error); }
-};
-
-/**
- * DELETE /company-admin/documents/:id
- * Delete a document from the vault
- */
-exports.deleteDocument = async (req, res, next) => {
-  try {
-    const { id } = req.params;
-    const existing = await prisma.document.findUnique({ where: { id } });
-    if (!existing) {
-      return sendError(res, { code: ERROR_CODES.NOT_FOUND, message: 'Document not found' }, HTTP_STATUS.NOT_FOUND);
-    }
-    await prisma.document.delete({ where: { id } });
-    return sendSuccess(res, { message: 'Document deleted successfully', id });
-  } catch (error) { next(error); }
-};
-
-// ----------------------------------------------------------------------
-// 13. REPORTS & ANALYTICS MENU
-// ----------------------------------------------------------------------
-exports.getReports = async (req, res, next) => {
-  try {
-    const companyId = await resolveCompanyId(req);
-    const whereScope = companyId ? { companyId } : {};
-    const scheduleScope = companyId ? { report: { companyId } } : {};
-
-    const [reports, schedules, loadsCount, driversCount, vehiclesCount] = await Promise.all([
-      prisma.report.findMany({ where: whereScope, orderBy: { createdAt: 'desc' } }),
-      prisma.reportSchedule.findMany({ where: scheduleScope, orderBy: { createdAt: 'desc' } }),
-      prisma.load.count({ where: whereScope }),
-      prisma.driver.count({ where: whereScope }),
-      prisma.vehicle.count({ where: whereScope })
-    ]);
-
-    const stats = {
-      totalReportsCount: reports.length,
-      recentlyViewedCount: reports.length,
-      scheduledReportsCount: schedules.length,
-      favouritesCount: 0,
-      downloadsMtd: 0,
-      totalLoads: loadsCount,
-      activeDrivers: driversCount,
-      totalVehicles: vehiclesCount
-    };
-
-    return sendSuccess(res, { reports, schedules, stats });
-  } catch (error) { next(error); }
-};
+// Duplicate document/report functions removed (kept implementations below)
 
 // ----------------------------------------------------------------------
 // 14. MESSAGES MENU
@@ -4236,29 +4035,7 @@ exports.createCustomerCommunication = async (req, res, next) => {
   } catch (error) { next(error); }
 };
 
-// ----------------------------------------------------------------------
-// 15. SUPPORT & KNOWLEDGE BASE MENU
-// ----------------------------------------------------------------------
-exports.getSupportAndKb = async (req, res, next) => {
-  try {
-    const companyId = await resolveCompanyId(req);
-    const whereScope = companyId ? { companyId } : {};
-
-    const tickets = await prisma.supportTicket.findMany({
-      where: whereScope,
-      include: { assignedAgent: true, replies: { include: { author: true } } },
-      orderBy: { createdAt: 'desc' }
-    });
-
-    const articles = [
-      { id: 'kb-1', title: 'How to Assign Drivers to Car Carrying Loads', category: 'Dispatch', views: 420 },
-      { id: 'kb-2', title: 'Managing Warehouse Pick & Pack Lanes', category: 'Warehouse', views: 310 },
-      { id: 'kb-3', title: 'Understanding Driver Fatigue & Pre-Start Compliance', category: 'Safety', views: 580 }
-    ];
-
-    return sendSuccess(res, { tickets, articles });
-  } catch (error) { next(error); }
-};
+// Duplicate getSupportAndKb removed (kept implementation below)
 
 /**
  * GET /company-admin/documents/stats
@@ -4277,11 +4054,70 @@ exports.getDocumentStats = async (req, res, next) => {
       ];
     }
 
+    const DRIVER_TYPES = ['Driver Documents', 'Dangerous Goods Certificate', 'Heavy Vehicle Driver License', 'Driver Medical Certificate', 'Forklift License', 'Fatigue Management Certificate'];
+
     const [company, driver, vehicle, customer, total] = await Promise.all([
-      prisma.document.count({ where: { ...baseWhere, type: 'Company Documents' } }),
-      prisma.document.count({ where: { ...baseWhere, type: 'Driver Documents' } }),
-      prisma.document.count({ where: { ...baseWhere, type: 'Vehicle Documents' } }),
-      prisma.document.count({ where: { ...baseWhere, type: 'Customer Documents' } }),
+      prisma.document.count({
+        where: {
+          AND: [
+            baseWhere,
+            {
+              OR: [
+                { type: 'Company Documents' },
+                {
+                  AND: [
+                    { driverId: null },
+                    { vehicleId: null },
+                    { loadId: null },
+                    { assetId: null },
+                    { type: { notIn: [...DRIVER_TYPES, 'Vehicle Documents', 'Customer Documents'] } }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      }),
+      prisma.document.count({
+        where: {
+          AND: [
+            baseWhere,
+            {
+              OR: [
+                { type: { in: DRIVER_TYPES } },
+                { driverId: { not: null } }
+              ]
+            }
+          ]
+        }
+      }),
+      prisma.document.count({
+        where: {
+          AND: [
+            baseWhere,
+            {
+              OR: [
+                { type: 'Vehicle Documents' },
+                { vehicleId: { not: null } },
+                { assetId: { not: null } }
+              ]
+            }
+          ]
+        }
+      }),
+      prisma.document.count({
+        where: {
+          AND: [
+            baseWhere,
+            {
+              OR: [
+                { type: 'Customer Documents' },
+                { loadId: { not: null } }
+              ]
+            }
+          ]
+        }
+      }),
       prisma.document.count({ where: baseWhere })
     ]);
 
@@ -4347,6 +4183,7 @@ exports.createDocument = async (req, res, next) => {
  */
 exports.deleteDocument = async (req, res, next) => {
   try {
+    if (await isOtherCompanyRecord(req, 'document', req.params.id)) return notFound(res, 'Document');
     const { id } = req.params;
     const existing = await prisma.document.findUnique({ where: { id } });
     if (!existing) {
@@ -4539,6 +4376,7 @@ exports.getAuditLogs = async (req, res, next) => {
 
 exports.deleteAuditLog = async (req, res, next) => {
   try {
+    if (await isOtherCompanyRecord(req, 'auditLog', req.params.id)) return notFound(res, 'Audit log');
     const { id } = req.params;
     await prisma.auditLog.delete({ where: { id } });
     return res.status(HTTP_STATUS.NO_CONTENT).send();
@@ -4580,15 +4418,58 @@ exports.updateSecuritySettings = async (req, res, next) => {
 exports.getSafetyChecklists = async (req, res, next) => {
   try {
     const companyId = await resolveCompanyId(req);
-    const whereScope = companyId ? { companyId } : {};
+    const driverIdFilter = req.query?.driverId ? String(req.query.driverId).trim() : null;
+    const whereScope = {
+      ...(companyId ? { driver: { companyId } } : {}),
+      ...(driverIdFilter ? { driverId: driverIdFilter } : {})
+    };
 
-    const checklists = await prisma.preStartChecklist.findMany({
-      where: whereScope,
-      include: { driver: true, load: true },
-      orderBy: { createdAt: 'desc' }
-    });
+    const [checklists, incidents] = await Promise.all([
+      prisma.preStartChecklist.findMany({
+        where: whereScope,
+        include: { driver: true, load: true, items: true },
+        orderBy: { createdAt: 'desc' }
+      }),
+      prisma.driverIncident ? prisma.driverIncident.findMany({
+        where: {
+          ...(companyId ? { driver: { companyId } } : {}),
+          ...(driverIdFilter ? { driverId: driverIdFilter } : {}),
+          category: 'Pre-Start Inspection Defect'
+        },
+        include: { driver: true },
+        orderBy: { createdAt: 'desc' },
+        take: 50
+      }).catch(() => []) : []
+    ]);
 
-    return sendSuccess(res, { checklists });
+    const defectAlerts = [
+      ...incidents.map(inc => ({
+        id: inc.id,
+        type: 'CHECKLIST_DEFECT',
+        driverId: inc.driverId,
+        driverName: inc.driver ? `${inc.driver.firstName || ''} ${inc.driver.lastName || ''}`.trim() : 'Driver',
+        vehicleRef: 'Assigned Vehicle',
+        reason: inc.description,
+        timestamp: inc.createdAt,
+        status: inc.status
+      })),
+      ...checklists
+        .filter(c => (c.failedCount || 0) > 0)
+        .map(c => ({
+          id: `CHK-${c.id}`,
+          type: 'CHECKLIST_DEFECT',
+          driverId: c.driverId,
+          driverName: c.driver ? `${c.driver.firstName || ''} ${c.driver.lastName || ''}`.trim() : 'Driver',
+          vehicleRef: c.vehicleRef || 'Assigned Vehicle',
+          failedCount: c.failedCount,
+          naCount: c.naCount,
+          reason: `${c.failedCount} defect(s) detected during daily safety inspection`,
+          timestamp: c.submittedAt || c.createdAt,
+          status: 'UNDER_REVIEW'
+        }))
+    ];
+
+    return sendSuccess(res, { checklists, defectAlerts });
   } catch (error) { next(error); }
 };
 
@@ -4599,9 +4480,6 @@ exports.createSafetyChecklist = async (req, res, next) => {
     let driverId = req.body.driverId;
     if (!driverId) {
       let driver = await prisma.driver.findFirst({ where: companyId ? { companyId } : {} });
-      if (!driver) {
-        driver = await prisma.driver.findFirst();
-      }
       if (!driver && companyId) {
         driver = await prisma.driver.create({
           data: {
@@ -4640,6 +4518,7 @@ exports.createSafetyChecklist = async (req, res, next) => {
 
 exports.updateSafetyChecklist = async (req, res, next) => {
   try {
+    if (await isOtherCompanyRecord(req, 'preStartChecklist', req.params.id)) return notFound(res, 'Checklist');
     const { id } = req.params;
     const { name, users, schedule, status, isDraft, strict, itemsText } = req.body;
 
@@ -4660,6 +4539,7 @@ exports.updateSafetyChecklist = async (req, res, next) => {
 
 exports.deleteSafetyChecklist = async (req, res, next) => {
   try {
+    if (await isOtherCompanyRecord(req, 'preStartChecklist', req.params.id)) return notFound(res, 'Checklist');
     const { id } = req.params;
     await prisma.preStartChecklist.delete({ where: { id } });
     return res.status(HTTP_STATUS.NO_CONTENT).send();
@@ -4684,6 +4564,7 @@ exports.getDeliveryIssues = async (req, res, next) => {
 
 exports.updateDeliveryIssueStatus = async (req, res, next) => {
   try {
+    if (await isOtherCompanyRecord(req, 'deliveryPOD', req.params.id)) return notFound(res, 'Delivery issue');
     const { id } = req.params;
     const { status, note } = req.body;
 
@@ -5092,49 +4973,8 @@ exports.getAvailableSubscriptionPlans = async (req, res, next) => {
 };
 
 // ----------------------------------------------------------------------
-// WAREHOUSE & REPORT EXTENDED CONTROLLERS
+// WAREHOUSE & REPORT EXTENDED CONTROLLERS (duplicate warehouse stubs removed; kept implementations below)
 // ----------------------------------------------------------------------
-exports.updateWarehouse = async (req, res, next) => {
-  try {
-    const { id } = req.params;
-    const payload = { ...req.body };
-    const photoVal = payload.photoUrl || payload.image || payload.photo;
-    let data;
-    try {
-      data = await prisma.warehouse.update({ where: { id }, data: payload });
-    } catch (e) {
-      delete payload.photoUrl;
-      delete payload.image;
-      delete payload.photo;
-      data = await prisma.warehouse.update({ where: { id }, data: payload });
-      if (photoVal !== undefined) {
-        await prisma.$executeRawUnsafe(
-          `UPDATE \`warehouse\` SET \`photoUrl\` = ? WHERE \`id\` = ?;`,
-          photoVal,
-          id
-        ).catch(() => {});
-        data.photoUrl = photoVal;
-      }
-    }
-    return sendSuccess(res, data);
-  } catch (error) { next(error); }
-};
-
-exports.deleteWarehouse = async (req, res, next) => {
-  try {
-    const { id } = req.params;
-    await prisma.warehouse.delete({ where: { id } });
-    return sendSuccess(res, { id, message: 'Warehouse deleted' });
-  } catch (error) { next(error); }
-};
-
-exports.getWarehouseLocations = async (req, res, next) => {
-  try {
-    const { id } = req.params;
-    const data = await prisma.loadLane.findMany({ where: { warehouseId: id } });
-    return sendSuccess(res, data);
-  } catch (error) { next(error); }
-};
 
 exports.getLoadById = async (req, res, next) => {
   try {
@@ -5156,7 +4996,7 @@ exports.getLoadById = async (req, res, next) => {
       }
     });
 
-    if (!load) {
+    if (!load || belongsToOtherCompany(req, load)) {
       return sendError(res, { code: ERROR_CODES.NOT_FOUND, message: 'Load not found' }, HTTP_STATUS.NOT_FOUND);
     }
 
@@ -5254,12 +5094,13 @@ exports.getLoadById = async (req, res, next) => {
       }
     }
 
-    return sendSuccess(res, { ...load, notes: cleanNotes, driverPayInfo, status: uiStatus });
+    return sendSuccess(res, { ...load, notes: cleanNotes, driverPayInfo, status: uiStatus, dbStatus: load.status });
   } catch (error) { next(error); }
 };
 
 exports.getLoadExpenses = async (req, res, next) => {
   try {
+    if (await isOtherCompanyRecord(req, 'load', req.params.id)) return notFound(res, 'Load');
     const { id } = req.params;
     const targetLoad = await prisma.load.findFirst({
       where: { OR: [{ id }, { loadRef: id }] }
@@ -5292,9 +5133,10 @@ exports.getLoadExpenses = async (req, res, next) => {
 
 exports.createLoadExpense = async (req, res, next) => {
   try {
+    if (await isOtherCompanyRecord(req, 'load', req.params.id)) return notFound(res, 'Load');
     const { id } = req.params;
     const companyId = await resolveCompanyId(req);
-    const targetLoad = await resolveOrCreateLoad(id, companyId);
+    const targetLoad = await resolveOrCreateLoad(id, companyId); // (tenant checked above)
     const { type, desc, description, amount, date, vendorName, receiptUrl, driverId, vehicleId } = req.body;
 
     const crypto = require('crypto');
@@ -5381,6 +5223,7 @@ exports.getDriverExpenses = async (req, res, next) => {
 
 exports.deleteLoadExpense = async (req, res, next) => {
   try {
+    if (await isOtherCompanyRecord(req, 'loadExpense', req.params.expenseId)) return notFound(res, 'Expense');
     const { expenseId } = req.params;
     await prisma.loadExpense.delete({ where: { id: expenseId } });
     return sendSuccess(res, { id: expenseId, message: 'Expense deleted successfully' });
@@ -5389,6 +5232,7 @@ exports.deleteLoadExpense = async (req, res, next) => {
 
 exports.getLoadStops = async (req, res, next) => {
   try {
+    if (await isOtherCompanyRecord(req, 'load', req.params.id)) return notFound(res, 'Load');
     const { id } = req.params;
     const targetLoad = await prisma.load.findFirst({
       where: { OR: [{ id }, { loadRef: id }] }
@@ -5417,9 +5261,10 @@ exports.getLoadStops = async (req, res, next) => {
 
 exports.createLoadStop = async (req, res, next) => {
   try {
+    if (await isOtherCompanyRecord(req, 'load', req.params.id)) return notFound(res, 'Load');
     const { id } = req.params;
     const companyId = await resolveCompanyId(req);
-    const targetLoad = await resolveOrCreateLoad(id, companyId);
+    const targetLoad = await resolveOrCreateLoad(id, companyId); // (tenant checked above)
 
     const { type, address, date, time, contactName, contactPhone, instructions } = req.body;
 
@@ -5467,6 +5312,7 @@ exports.createLoadStop = async (req, res, next) => {
 
 exports.updateLoadStop = async (req, res, next) => {
   try {
+    if (await isOtherCompanyRecord(req, 'routeStop', req.params.stopId)) return notFound(res, 'Stop');
     const { stopId } = req.params;
     const { type, address, date, contactName, contactPhone, instructions } = req.body;
 
@@ -5493,6 +5339,7 @@ exports.updateLoadStop = async (req, res, next) => {
 
 exports.deleteLoadStop = async (req, res, next) => {
   try {
+    if (await isOtherCompanyRecord(req, 'routeStop', req.params.stopId)) return notFound(res, 'Stop');
     const { stopId } = req.params;
     await prisma.routeStop.delete({ where: { id: stopId } });
     return sendSuccess(res, { id: stopId, message: 'Stop deleted successfully' });
@@ -5501,6 +5348,7 @@ exports.deleteLoadStop = async (req, res, next) => {
 
 exports.deleteLoadItem = async (req, res, next) => {
   try {
+    if (await isOtherCompanyRecord(req, 'load', req.params.id)) return notFound(res, 'Load');
     const { id, itemId } = req.params;
     const item = await prisma.loadItem.findFirst({
       where: {
@@ -5518,6 +5366,7 @@ exports.deleteLoadItem = async (req, res, next) => {
 
 exports.resolveLoadItemIssue = async (req, res, next) => {
   try {
+    if (await isOtherCompanyRecord(req, 'load', req.params.id)) return notFound(res, 'Load');
     const { id, itemId } = req.params;
     const { resolutionNotes } = req.body;
     const item = await prisma.loadItem.findFirst({
@@ -5725,6 +5574,7 @@ exports.createWarehouse = async (req, res, next) => {
 
 exports.updateWarehouse = async (req, res, next) => {
   try {
+    if (await isOtherCompanyRecord(req, 'warehouse', req.params.id)) return notFound(res, 'Warehouse');
     const { id } = req.params;
     const payload = { ...req.body };
     
@@ -5769,6 +5619,7 @@ exports.updateWarehouse = async (req, res, next) => {
 
 exports.deleteWarehouse = async (req, res, next) => {
   try {
+    if (await isOtherCompanyRecord(req, 'warehouse', req.params.id)) return notFound(res, 'Warehouse');
     const { id } = req.params;
     await prisma.warehouse.delete({ where: { id } });
     return sendSuccess(res, { id, message: 'Warehouse deleted successfully' });
@@ -6008,6 +5859,10 @@ exports.updateProfile = async (req, res, next) => {
     if (email && email.trim().toLowerCase() !== currentUser.email) updateData.email = email.trim().toLowerCase();
 
     if (newPassword && newPassword.trim().length > 0) {
+      // Changing your own password always needs the current one
+      if (!currentPassword) {
+        return sendError(res, { code: ERROR_CODES.VALIDATION_ERROR, message: 'Please enter your current password.' }, HTTP_STATUS.BAD_REQUEST);
+      }
       if (currentPassword) {
         const bcrypt = require('bcryptjs');
         const isMatch = await bcrypt.compare(currentPassword, currentUser.password);

@@ -78,9 +78,11 @@ exports.getPortalData = async (req, res, next) => {
     await syncMissingVehicleColumns().catch(() => {});
 
     const companyWhere = { companyId };
+    // Customer portal: a linked customer only sees its own customer record and the customer-portal users
+    const scopedCustomerId = await require('../utils/customerScope').getCustomerScopeId(req);
 
     const dbCustomers = await prisma.customer.findMany({
-      where: companyWhere,
+      where: scopedCustomerId ? { ...companyWhere, id: scopedCustomerId } : companyWhere,
       include: {
         accountManager: true,
         loads: { take: 5, orderBy: { createdAt: 'desc' } }
@@ -90,7 +92,7 @@ exports.getPortalData = async (req, res, next) => {
 
     const [dbUsers, dbBranches] = await Promise.all([
       prisma.user.findMany({
-        where: companyWhere,
+        where: scopedCustomerId ? { ...companyWhere, role: 'CUSTOMER' } : companyWhere,
         select: { id: true, name: true, email: true, role: true },
         orderBy: { createdAt: 'asc' }
       }).catch(() => []),

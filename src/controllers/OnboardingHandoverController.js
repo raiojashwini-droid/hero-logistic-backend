@@ -94,7 +94,10 @@ exports.submitToProvisioning = async (req, res, next) => {
       return sendSuccess(res, handover);
     }
 
-    const passwordHash = await bcrypt.hash('123456', 10);
+    const crypto = require('crypto');
+    const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789';
+    const temporaryPassword = Array.from(crypto.randomBytes(10)).map(b => chars[b % chars.length]).join('');
+    const passwordHash = await bcrypt.hash(temporaryPassword, 10);
 
     let plan = await prisma.subscriptionPlan.findFirst({
       where: { name: handover.selectedPlan || 'Professional' }
@@ -156,7 +159,7 @@ exports.submitToProvisioning = async (req, res, next) => {
       });
     }
 
-    return sendSuccess(res, { handover: updatedHandover, company, adminUser });
+    return sendSuccess(res, { handover: updatedHandover, company, adminUser, temporaryPassword });
   } catch (error) {
     next(error);
   }

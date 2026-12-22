@@ -163,13 +163,19 @@ exports.create = async (req, res, next) => {
 
     const rawAvatar = payload.avatarUrl || payload.photoPreview || payload.avatar || null;
 
-    let inputEmail = (payload.email || payload.EmailAddress || payload.Username || payload.username || '').trim() || null;
+    let inputEmail = (payload.email || payload.EmailAddress || payload.Username || payload.username || '').trim().toLowerCase() || null;
     let inputCode = (payload.driverCode || payload.EmployeeIDManualEditOption || '').trim() || null;
 
     if (inputCode) {
-      const existingCode = await prisma.driver.findFirst({ where: { driverCode: inputCode } });
+      const existingCode = await prisma.driver.findFirst({
+        where: { driverCode: inputCode, companyId: effectiveCompanyId }
+      });
       if (existingCode) {
-        inputCode = `${inputCode}_${Math.floor(100 + Math.random() * 900)}`;
+        return sendError(
+          res,
+          { code: ERROR_CODES.CONFLICT || 'CONFLICT', message: 'Employee ID already exists.' },
+          HTTP_STATUS.CONFLICT || 409
+        );
       }
     } else {
       inputCode = null;
@@ -203,8 +209,8 @@ exports.create = async (req, res, next) => {
         where: {
           OR: [
             { id: rawMgr },
-            { name: { equals: rawMgr, mode: 'insensitive' } },
-            { email: { equals: rawMgr, mode: 'insensitive' } }
+            { name: rawMgr },
+            { email: rawMgr }
           ],
           ...(effectiveCompanyId ? { companyId: effectiveCompanyId } : {})
         }
@@ -212,8 +218,7 @@ exports.create = async (req, res, next) => {
       if (foundMgr) {
         managerIdVal = foundMgr.id;
       } else {
-        const anyUser = await prisma.user.findUnique({ where: { id: rawMgr } }).catch(() => null);
-        managerIdVal = anyUser ? anyUser.id : null;
+        managerIdVal = null;
       }
     }
 
@@ -291,54 +296,115 @@ exports.create = async (req, res, next) => {
       }
     }
 
+    let temporaryPassword = null;
+    let existingReusableUserId = null;
+
     if (driverData.email) {
-      try {
-        const bcrypt = require('bcryptjs');
-        const cleanDrvEmail = driverData.email.toLowerCase().trim();
-        let linkedUser = await prisma.user.findFirst({ where: { email: cleanDrvEmail } });
-        if (!linkedUser) {
-          const rawPass = payload.password || payload.Password || '123456';
-          const passHash = await bcrypt.hash(rawPass, 10);
-          linkedUser = await prisma.user.create({
-            data: {
-              email: cleanDrvEmail,
-              name: `${driverData.firstName || ''} ${driverData.lastName || ''}`.trim() || 'Driver',
-              password: passHash,
-              role: 'DRIVER',
-              status: 'ACTIVE',
-              companyId: driverData.companyId || null,
-              branchId: driverData.branchId || null
-            }
-          });
+      const cleanDrvEmail = driverData.email.toLowerCase().trim();
+      driverData.email = cleanDrvEmail;
+
+      const existingDriverInCompany = await prisma.driver.findFirst({
+        where: { email: cleanDrvEmail, companyId: effectiveCompanyId }
+      });
+      if (existingDriverInCompany) {
+        return sendError(
+          res,
+          { code: ERROR_CODES.CONFLICT || 'CONFLICT', message: 'A driver with this email already exists.' },
+          HTTP_STATUS.CONFLICT || 409
+        );
+      }
+
+      const existingUser = await prisma.user.findFirst({ where: { email: cleanDrvEmail } });
+      if (existingUser) {
+        if (existingUser.companyId !== effectiveCompanyId || existingUser.role !== 'DRIVER') {
+          return sendError(
+            res,
+            { code: ERROR_CODES.CONFLICT || 'CONFLICT', message: 'This email is already registered with another account. Use a different email.' },
+            HTTP_STATUS.CONFLICT || 409
+          );
         }
-        if (linkedUser) {
-          driverData.userId = linkedUser.id;
+        const linkedToDriver = await prisma.driver.findFirst({
+          where: { userId: existingUser.id }
+        });
+        if (linkedToDriver) {
+          return sendError(
+            res,
+            { code: ERROR_CODES.CONFLICT || 'CONFLICT', message: 'A driver with this email already exists.' },
+            HTTP_STATUS.CONFLICT || 409
+          );
         }
-      } catch (uErr) {
-        console.warn('Could not auto-create user during driver creation:', uErr.message);
+        existingReusableUserId = existingUser.id;
       }
     }
 
+    const generateTempPassword = () => {
+      const crypto = require('crypto');
+      const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789';
+      const bytes = crypto.randomBytes(10);
+      let pwd = '';
+      for (let i = 0; i < 10; i++) {
+        pwd += chars[bytes[i] % chars.length];
+      }
+      return pwd;
+    };
+
     try {
-      const data = await prisma.driver.create({
-        data: driverData,
-        include: {
-          branch: true,
-          manager: true
+      const bcrypt = require('bcryptjs');
+      const data = await prisma.$transaction(async (tx) => {
+        if (driverData.email) {
+          if (existingReusableUserId) {
+            driverData.userId = existingReusableUserId;
+          } else {
+            const providedPass = (payload.password || payload.Password || '').trim();
+            const rawPass = providedPass || generateTempPassword();
+            if (!providedPass) {
+              temporaryPassword = rawPass;
+            }
+            const passHash = await bcrypt.hash(rawPass, 10);
+            const newUser = await tx.user.create({
+              data: {
+                email: driverData.email,
+                name: `${driverData.firstName || ''} ${driverData.lastName || ''}`.trim() || 'Driver',
+                password: passHash,
+                role: 'DRIVER',
+                status: 'ACTIVE',
+                companyId: driverData.companyId,
+                branchId: driverData.branchId || null
+              }
+            });
+            driverData.userId = newUser.id;
+          }
         }
+
+        return tx.driver.create({
+          data: driverData,
+          include: {
+            branch: true,
+            manager: true
+          }
+        });
       });
-      return sendSuccess(res, data, HTTP_STATUS.CREATED);
+
+      return sendSuccess(
+        res,
+        temporaryPassword ? { ...data, temporaryPassword } : data,
+        HTTP_STATUS.CREATED
+      );
     } catch (createErr) {
       if (createErr.code === 'P2002') {
-        driverData.email = `driver_${Date.now()}@herologistics.com.au`;
-        if (driverData.driverCode) {
-          driverData.driverCode = `${driverData.driverCode}_${Date.now()}`;
+        const target = String(createErr.meta?.target || '');
+        if (target.includes('driverCode')) {
+          return sendError(
+            res,
+            { code: ERROR_CODES.CONFLICT || 'CONFLICT', message: 'Employee ID already exists.' },
+            HTTP_STATUS.CONFLICT || 409
+          );
         }
-        const data = await prisma.driver.create({
-          data: driverData,
-          include: { branch: true, manager: true }
-        });
-        return sendSuccess(res, data, HTTP_STATUS.CREATED);
+        return sendError(
+          res,
+          { code: ERROR_CODES.CONFLICT || 'CONFLICT', message: 'A driver with this email already exists.' },
+          HTTP_STATUS.CONFLICT || 409
+        );
       }
       throw createErr;
     }
@@ -502,18 +568,13 @@ const sanitizeDriverPayload = async (rawPayload, companyId) => {
         where: {
           OR: [
             { id: repTo },
-            { name: { equals: repTo, mode: 'insensitive' } },
-            { email: { equals: repTo, mode: 'insensitive' } }
+            { name: repTo },
+            { email: repTo }
           ],
           ...(companyId ? { companyId } : {})
         }
       }).catch(() => null);
-      if (foundMgr) {
-        data.managerId = foundMgr.id;
-      } else {
-        const anyUser = await prisma.user.findUnique({ where: { id: repTo } }).catch(() => null);
-        data.managerId = anyUser ? anyUser.id : null;
-      }
+      data.managerId = foundMgr ? foundMgr.id : null;
     }
   }
 
@@ -590,16 +651,51 @@ exports.update = async (req, res, next) => {
 
     // Check existing driver for user linking
     const existingDriver = await prisma.driver.findUnique({ where: { id } });
+    const targetCompanyId = existingDriver?.companyId || companyId;
 
-    // Sync linked user email if email changed
-    if (updateData.email && existingDriver?.email && updateData.email.toLowerCase().trim() !== existingDriver.email.toLowerCase().trim()) {
-      try {
-        await prisma.user.updateMany({
-          where: { email: existingDriver.email.toLowerCase().trim() },
-          data: { email: updateData.email.toLowerCase().trim() }
+    if (updateData.driverCode) {
+      const dupCode = await prisma.driver.findFirst({
+        where: { driverCode: updateData.driverCode, companyId: targetCompanyId, id: { not: id } }
+      });
+      if (dupCode) {
+        return sendError(
+          res,
+          { code: ERROR_CODES.CONFLICT || 'CONFLICT', message: 'Employee ID already exists.' },
+          HTTP_STATUS.CONFLICT || 409
+        );
+      }
+    }
+
+    // Tenant-safe email validation & linked user sync
+    if (updateData.email) {
+      const cleanNewEmail = updateData.email.toLowerCase().trim();
+      updateData.email = cleanNewEmail;
+      const oldEmail = (existingDriver?.email || '').toLowerCase().trim();
+      if (cleanNewEmail !== oldEmail) {
+        const dupDriver = await prisma.driver.findFirst({
+          where: { email: cleanNewEmail, companyId: targetCompanyId, id: { not: id } }
         });
-      } catch (uErr) {
-        console.warn('Could not sync user email on driver update:', uErr.message);
+        if (dupDriver) {
+          return sendError(
+            res,
+            { code: ERROR_CODES.CONFLICT || 'CONFLICT', message: 'A driver with this email already exists.' },
+            HTTP_STATUS.CONFLICT || 409
+          );
+        }
+        const existingUser = await prisma.user.findFirst({ where: { email: cleanNewEmail } });
+        if (existingUser && existingUser.id !== existingDriver?.userId) {
+          return sendError(
+            res,
+            { code: ERROR_CODES.CONFLICT || 'CONFLICT', message: 'This email is already registered with another account. Use a different email.' },
+            HTTP_STATUS.CONFLICT || 409
+          );
+        }
+        if (existingDriver?.userId) {
+          await prisma.user.update({
+            where: { id: existingDriver.userId },
+            data: { email: cleanNewEmail }
+          });
+        }
       }
     }
 
