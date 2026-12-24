@@ -334,7 +334,7 @@ exports.getLoads = async (req, res, next) => {
     const [data, total] = await Promise.all([
       prisma.load.findMany({
         where, skip, take, orderBy,
-        include: { driver: true, truck: true, trailer: true, customer: true, stops: true, items: true }
+        include: { driver: true, truck: true, trailer: true, customer: true, stops: true, items: { include: { customer: { select: { id: true, name: true } } } } }
       }),
       prisma.load.count({ where })
     ]);
@@ -362,8 +362,20 @@ exports.createLoad = async (req, res, next) => {
     const payload = { ...rawPayload };
     payload.companyId = companyId;
     // Customer portal: a linked customer can only book loads for itself
-    const scopedCustomerId = await require('../utils/customerScope').getCustomerScopeId(req);
-    if (scopedCustomerId) payload.customerId = scopedCustomerId;
+    const customerScope = require('../utils/customerScope');
+    const scopedCustomerId = await customerScope.getCustomerScopeId(req);
+    if (customerScope.isUnlinkedCustomerScope(scopedCustomerId)) {
+      return sendError(res, {
+        code: ERROR_CODES.UNAUTHORIZED_ACCESS,
+        message: 'Your login is not linked to a customer account. Please contact the transport company.'
+      }, HTTP_STATUS.FORBIDDEN);
+    }
+    if (scopedCustomerId) {
+      payload.customerId = scopedCustomerId;
+      // Everything on a customer's own booking belongs to that customer
+      if (Array.isArray(items)) items.forEach(it => { if (it && typeof it === 'object') it.customerId = scopedCustomerId; });
+      if (Array.isArray(billedCustomerIds)) billedCustomerIds.splice(0, billedCustomerIds.length, scopedCustomerId);
+    }
 
     // Strip IDs to allow Prisma auto-generation
     delete payload.id;
@@ -660,7 +672,7 @@ exports.createLoad = async (req, res, next) => {
 
     const data = await prisma.load.create({
       data: cleanedData,
-      include: { driver: true, truck: true, customer: true, stops: true, items: true }
+      include: { driver: true, truck: true, customer: true, stops: true, items: { include: { customer: { select: { id: true, name: true } } } } }
     });
 
     // If agreed customer rate provided at load creation, pre-create Draft CustomerInvoice
@@ -899,15 +911,9 @@ exports.updateLoad = async (req, res, next) => {
 
     if (agreedRate !== null && parseFloat(agreedRate) > 0) {
       try {
-        const inv = await prisma.customerInvoice.findFirst({ where: { loadId: data.id } });
-        if (inv) {
-          await prisma.customerInvoice.update({
-            where: { id: inv.id },
-            data: { amount: parseFloat(agreedRate) }
-          });
-        } else {
-          await exports.autoGenerateLoadInvoice(data.id, data.companyId, parseFloat(agreedRate));
-        }
+        // Recalculate the load's DRAFT invoices with the new rate (sent/paid invoices are never changed)
+        const InvoiceService = require('../services/InvoiceService');
+        await InvoiceService.regenerateDraftInvoicesForLoad(data.id, { companyId: data.companyId, customAmount: parseFloat(agreedRate) });
       } catch (e) {}
     }
 
@@ -1042,187 +1048,11 @@ exports.getLoadInvoices = async (req, res, next) => {
 };
 
 exports.autoGenerateLoadInvoice = async (loadId, companyId, customAmount = null) => {
+  // All invoice maths (price source, GST treatment, billing-rule grouping) lives in InvoiceService.
   try {
-    if (!loadId) return null;
-
-    // 1. Fetch Target Load with billedCustomers + items (Phase 8: multi-customer support)
-    const targetLoad = await prisma.load.findUnique({
-      where: { id: loadId },
-      include: {
-        customer: true,
-        billedCustomers: { select: { id: true, name: true, email: true } },
-        items: { select: { id: true, customerId: true, quantity: true, weightKg: true } }
-      }
-    }).catch(() => null);
-
-    if (!targetLoad) return null;
-
-    // Evaluate Billing Readiness (STRICT: Invoices only created when load is DELIVERED/COMPLETED)
-    const isCompletedStatus = ['DELIVERED', 'COMPLETED', 'FULFILLED', 'CLOSED'].includes(targetLoad.status);
-    if (!isCompletedStatus) return null;
-
-    const targetCompanyId = companyId || targetLoad.companyId;
-
-    // 2. Phase 8: Determine which customers to invoice
-    let customersToInvoice = [];
-    if (targetLoad.billedCustomers && targetLoad.billedCustomers.length > 0) {
-      customersToInvoice = targetLoad.billedCustomers;
-    } else if (targetLoad.customer) {
-      customersToInvoice = [targetLoad.customer];
-    } else if (targetLoad.customerId) {
-      const primaryCust = await prisma.customer.findUnique({
-        where: { id: targetLoad.customerId },
-        select: { id: true, name: true, email: true }
-      }).catch(() => null);
-      if (primaryCust) customersToInvoice = [primaryCust];
-    }
-
-    // Also check item customer IDs if customersToInvoice is empty
-    if (customersToInvoice.length === 0 && targetLoad.items && targetLoad.items.length > 0) {
-      const itemCustIds = Array.from(new Set(targetLoad.items.map(it => it.customerId).filter(Boolean)));
-      if (itemCustIds.length > 0) {
-        const itemCusts = await prisma.customer.findMany({
-          where: { id: { in: itemCustIds } },
-          select: { id: true, name: true, email: true }
-        }).catch(() => []);
-        if (itemCusts.length > 0) customersToInvoice = itemCusts;
-      }
-    }
-
-    // Fallback: find or create a general customer
-    if (customersToInvoice.length === 0 && targetCompanyId) {
-      let cust = await prisma.customer.findFirst({ where: { companyId: targetCompanyId } }).catch(() => null);
-      if (!cust) {
-        const crypto = require('crypto');
-        cust = await prisma.customer.create({
-          data: { id: crypto.randomUUID(), companyId: targetCompanyId, name: 'General Freight Customer', email: 'accounts@generalcustomer.com.au' }
-        }).catch(() => null);
-      }
-      if (cust) customersToInvoice = [cust];
-    }
-
-    if (customersToInvoice.length === 0) return null;
-
-    // 3. Billing Rules check (Allow DRAFT invoice creation on delivery)
-    const ruleCustomerId = targetLoad.customerId || customersToInvoice[0]?.id;
-    const billingRule = await prisma.customerBillingRule.findFirst({ where: { customerId: ruleCustomerId } }).catch(() => null);
-    if (billingRule && billingRule.autoCreateInvoice === false) return null;
-    if (billingRule && (billingRule.requireManualApproval || billingRule.approvalRequired) && !isCompletedStatus) return null;
-    if (billingRule && ['weekly', 'monthly', 'fortnightly'].includes((billingRule.invoiceGrouping || '').toLowerCase()) && !isCompletedStatus) return null;
-
-    // 4. Calculate total load amount
-    let totalAmount = customAmount ? parseFloat(customAmount) : 0;
-    let snap = null;
-    if (targetLoad.pricingSnapshot) {
-      snap = typeof targetLoad.pricingSnapshot === 'string' ? JSON.parse(targetLoad.pricingSnapshot) : targetLoad.pricingSnapshot;
-    }
-    if (!totalAmount || totalAmount === 0) {
-      if (targetLoad.rate && parseFloat(targetLoad.rate) > 0) {
-        totalAmount = parseFloat(targetLoad.rate);
-      } else if (snap && (snap.totalIncGst || snap.totalExGst)) {
-        totalAmount = parseFloat(snap.totalIncGst || snap.totalExGst);
-      } else if (targetLoad.notes && targetLoad.notes.includes('[AGREED_RATE:')) {
-        const match = targetLoad.notes.match(/\[AGREED_RATE:([0-9.]+)/);
-        if (match && match[1]) totalAmount = parseFloat(match[1]);
-      }
-    }
-    const totalItemCount = targetLoad.items?.length || 1;
-    if (!totalAmount || totalAmount === 0) {
-      totalAmount = totalItemCount * 350.00;
-      if (totalAmount < 500) totalAmount = 500.00;
-    }
-
-    // 5. Extract per-customer breakdown list if available
-    const snapshotList = Array.isArray(snap)
-      ? snap
-      : (Array.isArray(snap?.billingSnapshots) ? snap.billingSnapshots : []);
-
-    const crypto = require('crypto');
-    const createdInvoices = [];
-    const isMultiCustomer = customersToInvoice.length > 1;
-
-    for (const customer of customersToInvoice) {
-      // Idempotency: one invoice per customer+load combo
-      const existingInvoice = await prisma.customerInvoice.findFirst({
-        where: { loadId, customerId: customer.id }
-      }).catch(() => null);
-      if (existingInvoice) { createdInvoices.push(existingInvoice); continue; }
-
-      // Look for exact breakdown in pricing snapshot for this customer
-      const customerSnap = snapshotList.find(s => 
-        String(s.customerId) === String(customer.id) ||
-        (s.customerName && customer.name && s.customerName.toLowerCase() === customer.name.toLowerCase())
-      );
-
-      let customerAmount = 0;
-      let lineItemDesc = `Freight Transport Services - Load ${targetLoad.loadRef || targetLoad.id}`;
-
-      if (customerSnap && parseFloat(customerSnap.charge) > 0) {
-        customerAmount = parseFloat(customerSnap.charge);
-        lineItemDesc = customerSnap.ruleDesc || `Transport Services for ${customer.name} (Load ${targetLoad.loadRef || targetLoad.id})`;
-      } else if (isMultiCustomer) {
-        const customerItems = (targetLoad.items || []).filter(i => String(i.customerId) === String(customer.id));
-        let itemsTotal = 0;
-        customerItems.forEach(it => {
-          try {
-            const parsedNotes = typeof it.notes === 'string' ? JSON.parse(it.notes) : it.notes;
-            if (parsedNotes?.itemCharge) itemsTotal += parseFloat(parsedNotes.itemCharge) || 0;
-          } catch(e) {}
-        });
-
-        if (itemsTotal > 0) {
-          customerAmount = itemsTotal;
-        } else if (totalAmount > 0) {
-          customerAmount = Math.round((customerItems.length / (totalItemCount || 1)) * totalAmount * 100) / 100;
-        } else {
-          customerAmount = Math.round((totalAmount / customersToInvoice.length) * 100) / 100;
-        }
-      } else {
-        customerAmount = totalAmount || parseFloat(targetLoad.rate) || 500.00;
-      }
-
-      // Build compliant line items with Subtotal (Ex GST) and 10% GST
-      const sub = Math.round((customerAmount / 1.10) * 100) / 100;
-      const gstVal = Math.round((customerAmount - sub) * 100) / 100;
-
-      const invoiceItems = [
-        {
-          desc: lineItemDesc,
-          qty: 1,
-          rate: sub,
-          amount: sub,
-          gst: gstVal,
-          total: customerAmount
-        }
-      ];
-
-      const invNum = `INV-${new Date().getFullYear()}-${Math.floor(10000 + Math.random() * 90000)}`;
-      const dueDate = new Date(); dueDate.setDate(dueDate.getDate() + 14);
-
-      const invoice = await prisma.customerInvoice.create({
-        data: {
-          id: crypto.randomUUID(),
-          invoiceNumber: invNum,
-          customerId: customer.id,
-          loadId: targetLoad.id,
-          amount: customerAmount,
-          appliedTaxRate: 0.10,
-          items: invoiceItems,
-          type: 'Freight',
-          status: 'DRAFT',
-          dueDate,
-          notes: isMultiCustomer
-            ? `Auto-generated draft for ${customer.name} — multi-customer load ${targetLoad.loadRef || targetLoad.id}`
-            : `Auto-generated draft invoice upon delivery confirmation for Load ${targetLoad.loadRef || targetLoad.id}`
-        },
-        include: { customer: { select: { id: true, name: true, email: true } } }
-      });
-      createdInvoices.push(invoice);
-    }
-
-    return createdInvoices[0] || null;
-
-
+    const InvoiceService = require('../services/InvoiceService');
+    const invoices = await InvoiceService.generateInvoicesForLoad(loadId, { companyId, customAmount });
+    return invoices[0] || null;
   } catch (err) {
     console.error('Error in autoGenerateLoadInvoice:', err?.message);
     return null;
@@ -1558,9 +1388,11 @@ exports.getLoadDocuments = async (req, res, next) => {
       where: { loadId: targetLoad.id },
       orderBy: { createdAt: 'desc' }
     });
-    const mapped = documents.map(doc => ({
+    const mapped = documents.map((doc, idx) => ({
       id: doc.id,
-      name: doc.fileUrl ? doc.fileUrl.split('/').pop() : `Document_${doc.id.slice(0, 5)}`,
+      name: doc.fileUrl
+        ? (doc.fileUrl.startsWith('data:') ? `${doc.type || 'POD_Photo'}_${idx + 1}.jpg` : doc.fileUrl.split('/').pop())
+        : `Document_${doc.id.slice(0, 5)}`,
       type: doc.type || 'Bill of Lading (BOL)',
       size: '1.2 MB',
       date: doc.createdAt ? new Date(doc.createdAt).toLocaleDateString('en-GB') : new Date().toLocaleDateString('en-GB'),
@@ -3675,6 +3507,11 @@ exports.createInvoice = async (req, res, next) => {
  */
 exports.updateInvoiceStatus = async (req, res, next) => {
   try {
+    // Customers cannot change invoice status themselves (e.g. mark as PAID): payments are recorded
+    // by the company's accounts team. There is no online payment gateway connected.
+    if (String(req.user?.role || '').toUpperCase() === 'CUSTOMER') {
+      return sendError(res, { code: ERROR_CODES.UNAUTHORIZED_ACCESS, message: 'Invoice status is managed by the transport company.' }, HTTP_STATUS.FORBIDDEN);
+    }
     if (await isOtherCompanyRecord(req, 'invoice', req.params.id)) return notFound(res, 'Invoice');
     const { id } = req.params;
     const { status } = req.body;
@@ -4987,7 +4824,7 @@ exports.getLoadById = async (req, res, next) => {
         trailer: true,
         customer: true,
         stops: { orderBy: { sequenceIndex: 'asc' } },
-        items: true,
+        items: { include: { customer: { select: { id: true, name: true } } } },
         expenses: { orderBy: { createdAt: 'desc' } },
         documents: { orderBy: { createdAt: 'desc' } },
         invoices: { orderBy: { createdAt: 'desc' } },
@@ -5925,72 +5762,10 @@ exports.cleanupDriverDefaults = async (req, res, next) => {
 
 exports.generateConsolidatedInvoices = async (req, res, next) => {
   try {
-    const { companyId } = req.user;
-    
-    // Find all customers with grouping rules set to weekly/monthly
-    const groupingRules = await prisma.customerBillingRule.findMany({
-      where: {
-        invoiceGrouping: { in: ['Weekly', 'Monthly', 'Fortnightly', 'weekly', 'monthly', 'fortnightly'] }
-      }
-    });
-
-    let generatedInvoices = [];
-
-    for (const rule of groupingRules) {
-      // Find all READY_TO_INVOICE loads for this customer that don't have an invoice yet
-      const eligibleLoads = await prisma.load.findMany({
-        where: {
-           customerId: rule.customerId,
-           companyId: companyId,
-           billingStatus: 'READY_TO_INVOICE',
-           invoices: { none: {} }
-        },
-        include: { customer: true }
-      });
-
-      if (eligibleLoads.length > 0) {
-         // Create ONE consolidated invoice
-         let totalAmount = 0;
-         const loadRefs = [];
-         for (const load of eligibleLoads) {
-            if (load.pricingSnapshot && load.pricingSnapshot.totalIncGst) {
-               totalAmount += parseFloat(load.pricingSnapshot.totalIncGst);
-            } else {
-               // Fallback if no snapshot
-               totalAmount += 250;
-            }
-            loadRefs.push(load.loadRef || load.id);
-         }
-
-         const crypto = require('crypto');
-         const invNum = `INV-${new Date().getFullYear()}-${Math.floor(10000 + Math.random() * 90000)}`;
-         const dueDate = new Date();
-         dueDate.setDate(dueDate.getDate() + (rule.paymentTerms || 14));
-
-         const invoice = await prisma.customerInvoice.create({
-            data: {
-              id: crypto.randomUUID(),
-              invoiceNumber: invNum,
-              customerId: rule.customerId,
-              loadId: eligibleLoads[0].id, // Link to first load for DB constraint, but notes mention all
-              amount: totalAmount,
-              status: 'DRAFT',
-              dueDate,
-              notes: `Consolidated ${rule.invoiceGrouping} invoice for loads: ${loadRefs.join(', ')}`
-            }
-         });
-         
-         // Update loads so they are marked as invoiced
-         await prisma.load.updateMany({
-            where: { id: { in: eligibleLoads.map(l => l.id) } },
-            data: { billingStatus: 'INVOICED' }
-         });
-
-         generatedInvoices.push(invoice);
-      }
-    }
-
-    return res.status(200).json({ success: true, message: 'Consolidated invoices generated', count: generatedInvoices.length, data: generatedInvoices });
+    const companyId = await resolveCompanyId(req);
+    const InvoiceService = require('../services/InvoiceService');
+    const invoices = await InvoiceService.generateConsolidatedInvoices(companyId);
+    return res.status(200).json({ success: true, message: 'Consolidated invoices generated', count: invoices.length, data: invoices });
   } catch (error) {
     next(error);
   }

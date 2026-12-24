@@ -770,6 +770,79 @@ exports.sendQuickMessage = async (req, res, next) => {
 // ============================================================================
 // 4. GET CHECKLIST CONTEXT (Vehicle info & Checklist history)
 // ============================================================================
+// ============================================================================
+// PRE-START CHECKLIST GATE
+// A driver must submit a (non-draft) pre-start checklist after EVERY login (client flow:
+// "first page after login is the checklist"), and again if a session outlives PRESTART_VALID_HOURS,
+// before doing driver work. The frontend shows a blocking popup; this enforces it server-side.
+// ============================================================================
+const PRESTART_VALID_HOURS = 24;
+
+// Login time of the current session: the access token is only signed at login (no refresh endpoint),
+// so its loginAt / iat claim is the moment this driver logged in.
+const getSessionLoginAt = (req) => {
+  const u = req?.user || {};
+  if (u.loginAt) {
+    const d = new Date(u.loginAt);
+    if (!isNaN(d.getTime())) return d;
+  }
+  if (u.iat) return new Date(Number(u.iat) * 1000);
+  return null;
+};
+exports.getSessionLoginAt = getSessionLoginAt;
+
+const getPreStartStatus = async (driverId, loginAt = null) => {
+  const latest = driverId
+    ? await prisma.preStartChecklist.findFirst({
+      where: { driverId, isDraft: false, submittedAt: { not: null } },
+      orderBy: { submittedAt: 'desc' },
+      select: { id: true, submittedAt: true }
+    }).catch(() => null)
+    : null;
+
+  const lastSubmittedAt = latest?.submittedAt || null;
+  const validUntil = lastSubmittedAt
+    ? new Date(new Date(lastSubmittedAt).getTime() + PRESTART_VALID_HOURS * 60 * 60 * 1000)
+    : null;
+
+  const expired = !validUntil || validUntil.getTime() <= Date.now();
+  // Submitted before this login -> belongs to an earlier session, a new one is required.
+  // (submittedAt is set server-side; compare at second precision like the token's iat.)
+  const beforeThisLogin = !!(lastSubmittedAt && loginAt &&
+    Math.floor(new Date(lastSubmittedAt).getTime() / 1000) < Math.floor(new Date(loginAt).getTime() / 1000));
+
+  return {
+    isDue: expired || beforeThisLogin,
+    reason: expired ? (lastSubmittedAt ? 'EXPIRED' : 'NEVER_SUBMITTED') : (beforeThisLogin ? 'NEW_LOGIN' : null),
+    lastSubmittedAt,
+    validUntil,
+    loginAt: loginAt || null,
+    validHours: PRESTART_VALID_HOURS,
+    lastChecklistId: latest?.id || null
+  };
+};
+exports.getPreStartStatus = getPreStartStatus;
+
+// Route middleware: blocks driver work actions until a valid pre-start checklist exists.
+exports.requireValidPreStart = async (req, res, next) => {
+  try {
+    if (req.user?.role !== 'DRIVER') return next();
+    const driver = await resolveDriver(req);
+    if (!driver) return next(); // handler itself returns "driver not found"
+
+    const status = await getPreStartStatus(driver.id, getSessionLoginAt(req));
+    if (status.isDue) {
+      return sendError(res, {
+        code: 'PRESTART_CHECKLIST_REQUIRED',
+        message: 'Complete your pre-start safety checklist for this login before continuing.'
+      }, HTTP_STATUS.FORBIDDEN);
+    }
+    return next();
+  } catch (error) {
+    next(error);
+  }
+};
+
 exports.getChecklistContext = async (req, res, next) => {
   try {
     const driver = await resolveDriver(req);
@@ -778,14 +851,15 @@ exports.getChecklistContext = async (req, res, next) => {
     }
     const driverId = driver?.id || '';
 
-    const [driverLoads, preStartChecklists, assignedVehicle] = await Promise.all([
+    const [driverLoads, preStartChecklists, assignedVehicle, checklistStatus] = await Promise.all([
       prisma.load.findMany({
         where: { driverId },
         orderBy: { createdAt: 'desc' },
         take: 5
       }).catch(() => []),
+      // History shows submitted checklists only (drafts are not a completed inspection)
       prisma.preStartChecklist.findMany({
-        where: { driverId },
+        where: { driverId, isDraft: false },
         orderBy: { createdAt: 'desc' },
         take: 5
       }).catch(() => []),
@@ -793,7 +867,8 @@ exports.getChecklistContext = async (req, res, next) => {
         ? Promise.resolve(driver.currentVehicle[0])
         : (driverId ? prisma.vehicle.findFirst({
           where: { currentDriverId: driverId }
-        }).catch(() => null) : Promise.resolve(null))
+        }).catch(() => null) : Promise.resolve(null)),
+      getPreStartStatus(driverId, getSessionLoginAt(req))
     ]);
 
     const activeLoads = driverLoads.filter(l => ['ASSIGNED', 'IN_TRANSIT', 'DISPATCHED', 'ACTIVE', 'PENDING'].includes(l.status));
@@ -827,7 +902,9 @@ exports.getChecklistContext = async (req, res, next) => {
         status: isPass ? 'Pass' : 'Fail',
         vehicle: c.vehicleRef || vehicleData?.rego || null,
         trailer: c.trailerRef || null,
-        notes: c.notes || null
+        notes: c.notes || null,
+        createdAt: c.createdAt,
+        submittedAt: c.submittedAt || null
       };
     });
 
@@ -873,6 +950,7 @@ exports.getChecklistContext = async (req, res, next) => {
       loadRef: loadRef,
       trailerRef: currentLoadObj ? (currentLoadObj.trailerRego || 'No Trailer Assigned') : 'No Trailer Assigned',
       lastChecklists: lastChecklists,
+      checklistStatus,
       template: itemsTemplate,
       lastSaved: preStartChecklists[0] ? new Date(preStartChecklists[0].createdAt).toLocaleString('en-AU', { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' }) : 'Never'
     });
@@ -1697,7 +1775,7 @@ exports.getDeliveryPOD = async (req, res, next) => {
           stops: { orderBy: { sequenceIndex: 'asc' } },
           items: { include: { customer: { select: { id: true, name: true, contactName: true } } } },
           billedCustomers: { select: { id: true, name: true, contactName: true } },
-          customer: true
+          customer: { include: { billingRules: true } }
         },
         orderBy: { createdAt: 'desc' }
       }).catch(() => null);
@@ -1712,7 +1790,7 @@ exports.getDeliveryPOD = async (req, res, next) => {
             stops: { orderBy: { sequenceIndex: 'asc' } },
             items: { include: { customer: { select: { id: true, name: true, contactName: true } } } },
             billedCustomers: { select: { id: true, name: true, contactName: true } },
-            customer: true
+            customer: { include: { billingRules: true } }
           },
           orderBy: { createdAt: 'desc' }
         }).catch(() => null);
@@ -1773,10 +1851,21 @@ exports.getDeliveryPOD = async (req, res, next) => {
 
     const totalCarsCount = cars.length;
     const deliveredCount = cars.filter(c => c.delivered).length;
+    const podRequired = Boolean(
+      load.customer?.billingRules?.some((rule) => rule.podRequired === true)
+    );
+    const existingPodDocs = prisma.document
+      ? await prisma.document.findMany({
+          where: { loadId: load.id, type: 'POD_PHOTO' },
+          orderBy: { createdAt: 'asc' }
+        }).catch(() => [])
+      : [];
 
     const responseData = {
       id: load.loadRef || load.loadNumber || load.id,
       dbId: load.id,
+      podRequired,
+      podPhotos: existingPodDocs.map((doc) => ({ id: doc.id, url: doc.fileUrl })),
       origin,
       destination,
       pickupLocation: deliveryLocation,
@@ -1887,6 +1976,30 @@ exports.confirmDeliveryPOD = async (req, res, next) => {
       return sendError(res, { code: 'VALIDATION_ERROR', message: 'Load ID is strictly required to confirm delivery for Multiple Independent Loads.' }, 400);
     }
 
+    const validPhotos = Array.isArray(photos)
+      ? photos.map(p => (typeof p === 'string' ? p : p?.url)).filter(Boolean)
+      : [];
+
+    if (targetLoadId && prisma.load) {
+      const loadForRule = await prisma.load.findFirst({
+        where: {
+          id: targetLoadId,
+          ...(driver?.companyId && { companyId: driver.companyId })
+        },
+        include: { customer: { include: { billingRules: true } } }
+      }).catch(() => null);
+      const isPodRequired = Boolean(
+        loadForRule?.customer?.billingRules?.some((rule) => rule.podRequired === true)
+      );
+      if (isPodRequired && validPhotos.length === 0) {
+        return sendError(
+          res,
+          { code: 'VALIDATION_ERROR', message: 'At least 1 Proof of Delivery photo is required for this customer.' },
+          400
+        );
+      }
+    }
+
     const signaturePath = signature ? saveBase64Image(signature, 'signatures') : null;
 
     const deliveredAt = new Date();
@@ -1986,11 +2099,24 @@ exports.confirmDeliveryPOD = async (req, res, next) => {
         data: {
           driverId: driver.id,
           loadId: targetLoadId,
-          signeeName: mode === 'after-hours' ? 'After-Hours Safe Drop' : 'Auto World Sydney Receiver',
+          signeeName: mode === 'after-hours' ? 'After-Hours Safe Drop' : (req.body.signatureName || 'Customer Signed'),
           signatureUrl: signaturePath,
           deliveryNotes: notes || 'Delivery completed'
         }
       }).catch(() => null);
+    }
+
+    if (driver && targetLoadId && validPhotos.length > 0 && prisma.document) {
+      for (const photoUrl of validPhotos) {
+        await prisma.document.create({
+          data: {
+            type: 'POD_PHOTO',
+            fileUrl: photoUrl,
+            loadId: targetLoadId,
+            driverId: driver.id
+          }
+        }).catch(() => null);
+      }
     }
 
     if (driver && prisma.proofOfDelivery) {

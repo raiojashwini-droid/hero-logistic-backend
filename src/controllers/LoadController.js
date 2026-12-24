@@ -95,6 +95,7 @@ exports.getById = async (req, res, next) => {
         stops: true,
         items: { include: { customer: true } },
         deliveryPods: true,
+        documents: { orderBy: { createdAt: 'desc' } },
         expenses: true
       }
     });
@@ -918,7 +919,7 @@ exports.getActiveLoads = async (req, res, next) => {
           trailer: true,
           customer: true,
           stops: true,
-          items: true
+          items: { include: { customer: { select: { id: true, name: true } } } }
         },
         orderBy: { createdAt: 'desc' }
       }).catch(() => []),

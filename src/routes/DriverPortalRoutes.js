@@ -24,18 +24,18 @@ router.post('/checklists', DriverPortalController.submitChecklist);
 router.get('/pickup-load', DriverPortalController.getPickupLoad);
 // Phase 1: Customer list for a specific load (powers Driver Add Item dropdown)
 router.get('/pickup-load/customers', DriverPortalController.getPickupCustomers);
-router.post('/pickup-load/item-status', DriverPortalController.updatePickupItemStatus);
-router.post('/pickup-load/add-item', DriverPortalController.addPickupItem);
+router.post('/pickup-load/item-status', DriverPortalController.requireValidPreStart, DriverPortalController.updatePickupItemStatus);
+router.post('/pickup-load/add-item', DriverPortalController.requireValidPreStart, DriverPortalController.addPickupItem);
 router.put('/pickup-load/item/:id', DriverPortalController.updatePickupItem);
 router.delete('/pickup-load/item/:id', DriverPortalController.deletePickupItem);
 router.post('/pickup-load/scan-vin', DriverPortalController.scanVinCode);
-router.post('/pickup-load/confirm-pickup', DriverPortalController.confirmPickupLoad);
+router.post('/pickup-load/confirm-pickup', DriverPortalController.requireValidPreStart, DriverPortalController.confirmPickupLoad);
 
 // Added routes for Driver Dashboard Delivery & POD API
 router.get('/delivery-pod', DriverPortalController.getDeliveryPOD);
-router.post('/delivery-pod/item-status', DriverPortalController.updateDeliveryItemStatus);
+router.post('/delivery-pod/item-status', DriverPortalController.requireValidPreStart, DriverPortalController.updateDeliveryItemStatus);
 router.post('/delivery-pod/scan-vin', DriverPortalController.scanDeliveryVinCode);
-router.post('/delivery-pod/confirm-delivery', DriverPortalController.confirmDeliveryPOD);
+router.post('/delivery-pod/confirm-delivery', DriverPortalController.requireValidPreStart, DriverPortalController.confirmDeliveryPOD);
 
 router.get('/active-run', DriverPortalController.getActiveRun);
 router.get('/jobs', DriverPortalController.getJobs);

@@ -244,109 +244,22 @@ class PricingService {
    * Evaluates whether a Load satisfies Customer Billing Rules to become READY_TO_INVOICE
    */
   static async evaluateBillingStatus(loadId) {
+    // Single source of truth for billing rules lives in InvoiceService (POD, PO, approval, trigger).
     try {
-      const load = await prisma.load.findUnique({
-        where: { id: loadId },
-        include: {
-          customer: true,
-          deliveryPods: true,
-          documents: true,
-          items: true
-        }
-      });
+      const InvoiceService = require('./InvoiceService');
+      const readiness = await InvoiceService.getBillingReadiness(loadId);
+      if (!readiness) return 'NOT_READY';
 
-      if (!load) return 'NOT_READY';
+      const current = await prisma.load.findUnique({ where: { id: loadId }, select: { billingStatus: true } }).catch(() => null);
+      let newStatus = readiness.billingStatus;
+      // Some customers ready while another is on hold: the ready ones can still be invoiced now
+      if (newStatus === 'BILLING_BLOCKED' && readiness.customers.some(c => !c.invoiced && c.ready)) newStatus = 'READY_TO_INVOICE';
 
-      const isDelivered = ['DELIVERED', 'COMPLETED', 'FULFILLED', 'CLOSED'].includes(load.status);
-      const hasPod = (load.deliveryPods && load.deliveryPods.length > 0) || (load.documents && load.documents.some(d => (d.type || '').toUpperCase().includes('POD') || (d.name || '').toUpperCase().includes('POD')));
-
-      const billingRule = await prisma.customerBillingRule.findFirst({
-        where: { customerId: load.customerId }
-      }).catch(() => null);
-
-      let isReady = false;
-      let blockedReason = null;
-
-      if (billingRule) {
-        const trigger = (billingRule.invoiceTrigger || 'Delivery completed').toLowerCase();
-        let triggerMet = false;
-
-        if (trigger.includes('creation')) {
-          triggerMet = true;
-        } else if (trigger.includes('pod') || trigger.includes('delivery')) {
-          triggerMet = isDelivered;
-        } else {
-          triggerMet = isDelivered;
-        }
-
-        if (!triggerMet) {
-          isReady = false;
-        } else {
-          let conditionsMet = true;
-
-          // Check strict UI boolean toggles for Billing Rules
-          
-          // 1. POD Required
-          if (billingRule.podRequired) {
-            if (!hasPod) {
-              conditionsMet = false;
-              blockedReason = 'MISSING_POD';
-            }
-          }
-
-          // 2. Customer PO Required
-          if (billingRule.customerPoRequired) {
-            const hasPo = load.notes?.toLowerCase().includes('po:') || load.loadRef?.toLowerCase().startsWith('po-') || (load.customerRef && load.customerRef.trim() !== '');
-            if (!hasPo) {
-              conditionsMet = false;
-              blockedReason = 'MISSING_PO_NUMBER';
-            }
-          }
-
-          // 3. Include Job Photos
-          if (billingRule.includeJobPhotos) {
-            const hasPhotos = load.documents && load.documents.some(d => (d.type || '').toUpperCase().includes('PHOTO') || (d.name || '').toUpperCase().includes('PHOTO') || d.url?.match(/.(jpeg|jpg|gif|png)$/i) != null);
-            if (!hasPhotos) {
-              // Note: If photos are missing, we just don't attach them to the invoice, or we can block it.
-              // For strictness, if they require job photos and none exist, we might block it.
-              // We'll block it to enforce the rule.
-              conditionsMet = false;
-              blockedReason = 'MISSING_JOB_PHOTOS';
-            }
-          }
-
-          // 4. Manual Approval Required
-          if (billingRule.requireManualApproval || billingRule.approvalRequired) {
-            const isApproved = load.notes?.includes('[BILLING_APPROVED]') || load.billingStatus === 'APPROVED';
-            if (!isApproved) {
-              conditionsMet = false;
-              blockedReason = 'PENDING_APPROVAL';
-            }
-          }
-
-          isReady = conditionsMet;
-        }
-      } else {
-        // Fallback default logic: must be delivered and have POD
-        isReady = isDelivered && hasPod;
-        if (isDelivered && !hasPod) blockedReason = 'MISSING_POD';
+      const keep = ['INVOICED', 'APPROVED'].includes(current?.billingStatus) && newStatus !== 'INVOICED';
+      if (!keep && current && current.billingStatus !== newStatus) {
+        await prisma.load.update({ where: { id: loadId }, data: { billingStatus: newStatus } }).catch(() => {});
       }
-
-      let newStatus = 'NOT_READY';
-      if (isReady || isDelivered) {
-        newStatus = 'READY_TO_INVOICE';
-      } else if (blockedReason) {
-        newStatus = 'BILLING_BLOCKED';
-      }
-
-      if (load.billingStatus !== newStatus && load.billingStatus !== 'INVOICED') {
-        await prisma.load.update({
-          where: { id: loadId },
-          data: { billingStatus: newStatus }
-        }).catch(() => {});
-      }
-
-      return newStatus;
+      return keep ? (current.billingStatus === 'APPROVED' ? 'READY_TO_INVOICE' : current.billingStatus) : newStatus;
     } catch (err) {
       console.warn('Error evaluating billing status:', err?.message);
       return 'NOT_READY';

@@ -74,7 +74,14 @@ exports.getAll = async (req, res, next) => {
         return sendList(res, [], buildPaginationMeta(0, currentPage, pageSize, req.query.sort));
       }
       where.companyId = companyId;
-      if (requesterRole(req) === 'CUSTOMER') where.role = 'CUSTOMER';
+      if (requesterRole(req) === 'CUSTOMER') {
+        const ownId = req.user?.id || req.user?.userId;
+        if (!ownId) {
+          return sendList(res, [], buildPaginationMeta(0, currentPage, pageSize, req.query.sort));
+        }
+        where.role = 'CUSTOMER';
+        where.id = String(ownId);
+      }
     } else if (req.query.companyId) {
       where.companyId = req.query.companyId;
     }
@@ -107,7 +114,13 @@ exports.getById = async (req, res, next) => {
         return sendError(res, { code: ERROR_CODES.NOT_FOUND, message: 'User not found' }, HTTP_STATUS.NOT_FOUND);
       }
       where.companyId = companyId;
-      if (requesterRole(req) === 'CUSTOMER') where.role = 'CUSTOMER';
+      if (requesterRole(req) === 'CUSTOMER') {
+        const ownId = req.user?.id || req.user?.userId;
+        if (!ownId || String(req.params.id) !== String(ownId)) {
+          return sendError(res, { code: ERROR_CODES.NOT_FOUND, message: 'User not found' }, HTTP_STATUS.NOT_FOUND);
+        }
+        where.role = 'CUSTOMER';
+      }
     }
 
     const data = await prisma.user.findFirst({ where });
@@ -128,6 +141,9 @@ exports.getById = async (req, res, next) => {
 // Create new User
 exports.create = async (req, res, next) => {
   try {
+    if (requesterRole(req) === 'CUSTOMER') {
+      return forbid(res, 'Please contact your transport company to add portal users.');
+    }
     const { name, email, password, role, phone, status, passwordSetupType } = req.body;
     const effectiveCompanyId = getEffectiveCompanyId(req);
 
@@ -159,6 +175,10 @@ exports.create = async (req, res, next) => {
     const hashedPassword = await bcrypt.hash(rawPassword, 10);
 
     let companyId = req.body.companyId;
+
+    if (requesterRole(req) === 'CUSTOMER') {
+      return forbid(res, 'Please contact your transport company to remove portal users.');
+    }
 
     if (req.user?.role !== 'SUPER_ADMIN') {
       if (PLATFORM_ROLES.includes(roleEnum)) {
@@ -253,8 +273,11 @@ exports.update = async (req, res, next) => {
       if (!isFullUserAdmin(req)) {
         const isSelf = String(existingUser.id) === String(req.user?.id || req.user?.userId);
         if (requesterRole(req) === 'CUSTOMER') {
-          if (existingUser.role !== 'CUSTOMER') return forbid(res, 'You can only manage customer portal users.');
-          if (role !== undefined) req.body.role = 'CUSTOMER';
+          if (!isSelf) return forbid(res, 'You can only edit your own login.');
+          delete req.body.email;
+          delete req.body.companyId;
+          delete req.body.status;
+          req.body.role = 'CUSTOMER';
         } else {
           if (existingUser.role === 'COMPANY_ADMIN' && !isSelf) return forbid(res, ADMIN_ONLY_MSG);
           if (role !== undefined) {
@@ -271,14 +294,17 @@ exports.update = async (req, res, next) => {
       }
     }
 
+    const isCustomerRequester = requesterRole(req) === 'CUSTOMER';
     const updateData = {};
     if (name !== undefined) updateData.name = name.trim();
-    if (email !== undefined) updateData.email = email.trim().toLowerCase();
+    if (!isCustomerRequester && email !== undefined) updateData.email = email.trim().toLowerCase();
     if (phone !== undefined) updateData.phone = phone ? phone.trim() : null;
-    if (status !== undefined) updateData.status = mapStatusEnum(status);
+    if (!isCustomerRequester && status !== undefined) updateData.status = mapStatusEnum(status);
     
     let roleEnum = undefined;
-    if (req.body.role !== undefined) {
+    if (isCustomerRequester) {
+      updateData.role = 'CUSTOMER';
+    } else if (req.body.role !== undefined) {
       roleEnum = mapRoleEnum(req.body.role);
       if (req.user?.role !== 'SUPER_ADMIN' && PLATFORM_ROLES.includes(roleEnum)) {
         return sendError(res, {
@@ -289,7 +315,7 @@ exports.update = async (req, res, next) => {
       updateData.role = roleEnum;
     }
 
-    if (roleEnum !== undefined || companyId !== undefined) {
+    if (!isCustomerRequester && (roleEnum !== undefined || companyId !== undefined)) {
       let currentRole = roleEnum;
       if (!currentRole) {
         const userRec = await prisma.user.findUnique({ where: { id } });
@@ -432,6 +458,10 @@ exports.delete = async (req, res, next) => {
   try {
     const { id } = req.params;
     const effectiveCompanyId = getEffectiveCompanyId(req);
+
+    if (requesterRole(req) === 'CUSTOMER') {
+      return forbid(res, 'Please contact your transport company to remove portal users.');
+    }
 
     if (req.user?.role !== 'SUPER_ADMIN') {
       if (!effectiveCompanyId) return res.status(HTTP_STATUS.NO_CONTENT).send();

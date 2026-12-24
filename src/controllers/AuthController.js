@@ -1,7 +1,7 @@
 const AuthService = require('../services/AuthService');
 const { sendSuccess, sendError } = require('../utils/apiResponse');
 const { HTTP_STATUS, ERROR_CODES } = require('../config/constants');
-const { JWT_SECRET } = require('../config/env');
+const { JWT_SECRET, JWT_EXPIRES_IN, ACCESS_TOKEN_MAX_AGE_MS } = require('../config/env');
 
 exports.login = async (req, res, next) => {
   try {
@@ -24,7 +24,7 @@ exports.login = async (req, res, next) => {
 
     res.cookie('accessToken', accessToken, {
       ...cookieOptions,
-      maxAge: 15 * 60 * 1000 // 15 mins
+      maxAge: ACCESS_TOKEN_MAX_AGE_MS // same lifetime as the token itself
     });
 
     res.cookie('refreshToken', refreshToken, {
@@ -273,7 +273,7 @@ exports.impersonate = async (req, res, next) => {
     }).catch(err => console.warn('ImpersonationSession audit log warning:', err.message));
 
     // 4. Generate the impersonated accessToken
-    const EXPIRES_IN = process.env.JWT_EXPIRES_IN || '15m';
+    const EXPIRES_IN = JWT_EXPIRES_IN;
     const isProd = process.env.NODE_ENV === 'production';
 
     const impersonatedToken = jwt.sign(
@@ -296,7 +296,7 @@ exports.impersonate = async (req, res, next) => {
       secure: isProd,
       sameSite: isProd ? 'none' : 'lax',
       path: '/',
-      maxAge: 15 * 60 * 1000
+      maxAge: ACCESS_TOKEN_MAX_AGE_MS
     });
 
     // Remove password
@@ -350,7 +350,7 @@ exports.exitImpersonate = async (req, res, next) => {
     }
 
     // Generate original Super Admin token
-    const EXPIRES_IN = process.env.JWT_EXPIRES_IN || '15m';
+    const EXPIRES_IN = JWT_EXPIRES_IN;
 
     const accessToken = jwt.sign(
       { userId: actor.id, role: actor.role, tenantId: actor.companyId },
@@ -362,7 +362,7 @@ exports.exitImpersonate = async (req, res, next) => {
       httpOnly: true,
       secure: process.env.NODE_ENV === 'production',
       sameSite: 'lax',
-      maxAge: 15 * 60 * 1000
+      maxAge: ACCESS_TOKEN_MAX_AGE_MS
     });
 
     // Remove password

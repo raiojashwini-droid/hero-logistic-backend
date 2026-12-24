@@ -5,9 +5,9 @@
  * the user's login email must match the Customer's email. When a link exists, the
  * customer portal only sees that customer's loads and invoices.
  *
- * When no Customer record matches, this returns null and the portal behaves as before,
- * so existing customer logins keep working. To separate a customer's data, set the
- * Customer record's email to the portal user's login email.
+ * Portal logins are created from Company Admin → Customers → Portal Login, which sets
+ * the Customer record's email to the login email. When no Customer record matches,
+ * the user is "unlinked" and sees no customer data at all.
  */
 const prisma = require('./prismaClient');
 
@@ -35,9 +35,16 @@ async function getCustomerScopeId(req) {
     customerId = null;
   }
 
+  // A CUSTOMER login that is not linked to any Customer record must see NOTHING (never the whole
+  // company's loads/invoices). A non-matching id makes every `where.customerId = scope` filter empty.
+  if (!customerId) customerId = UNLINKED_CUSTOMER_SCOPE;
+
   req._customerScopeResolved = true;
   req._customerScopeId = customerId;
   return customerId;
 }
 
-module.exports = { getCustomerScopeId };
+const UNLINKED_CUSTOMER_SCOPE = '__UNLINKED_CUSTOMER__';
+const isUnlinkedCustomerScope = (scopeId) => scopeId === UNLINKED_CUSTOMER_SCOPE;
+
+module.exports = { getCustomerScopeId, UNLINKED_CUSTOMER_SCOPE, isUnlinkedCustomerScope };

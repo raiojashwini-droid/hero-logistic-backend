@@ -1,9 +1,9 @@
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const prisma = require('../utils/prismaClient');
-const { JWT_SECRET } = require('../config/env');
+const { JWT_SECRET, JWT_EXPIRES_IN } = require('../config/env');
 
-const EXPIRES_IN = process.env.JWT_EXPIRES_IN || '15m';
+const EXPIRES_IN = JWT_EXPIRES_IN;
 const REFRESH_SECRET = process.env.JWT_REFRESH_SECRET || 'fallback-refresh-secret';
 const REFRESH_EXPIRES_IN = '7d';
 

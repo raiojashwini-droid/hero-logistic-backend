@@ -30,6 +30,8 @@ router.get('/loads/:id/expenses', ctrl.getLoadExpenses);
 router.post('/loads/:id/expenses', ctrl.createLoadExpense);
 router.delete('/loads/:id/expenses/:expenseId', ctrl.deleteLoadExpense);
 router.get('/loads/:id/invoices', ctrl.getLoadInvoices);
+router.get('/loads/:id/billing-readiness', require('../controllers/LoadBillingController').getBillingReadiness);
+router.post('/loads/:id/billing-approve', require('../controllers/LoadBillingController').approveBilling);
 router.post('/loads/:id/invoices', ctrl.createLoadInvoice);
 router.delete('/loads/:id/invoices/:invoiceId', ctrl.deleteLoadInvoice);
 router.get('/loads/:id/documents', ctrl.getLoadDocuments);
@@ -210,6 +212,9 @@ router.put('/customers/:id/rate-cards/:cardId', CustomerController.updateRateCar
 router.delete('/customers/:id/rate-cards/:cardId', CustomerController.deleteRateCard);
 router.get('/customers/:id/contacts', CustomerController.getContacts);
 router.post('/customers/:id/contacts', CustomerController.addContact);
+router.get('/customers/:id/portal-access', CustomerController.getPortalAccess);
+router.post('/customers/:id/portal-access', CustomerController.savePortalAccess);
+router.delete('/customers/:id/portal-access', CustomerController.disablePortalAccess);
 
 // 21. Subscription & Billing
 router.get('/subscription-billing', ctrl.getSubscriptionBilling);

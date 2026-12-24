@@ -266,6 +266,31 @@ exports.create = async (req, res, next) => {
         loads: true
       }
     });
+
+    // Optional: create the customer's portal login at the same time
+    const portal = raw.portalAccess;
+    if (portal && portal.enabled) {
+      if (!PORTAL_MANAGER_ROLES.includes(String(req.user?.role || '').toUpperCase())) {
+        await prisma.customer.delete({ where: { id: data.id } }).catch(() => null);
+        return sendError(res, { code: ERROR_CODES.UNAUTHORIZED_ACCESS, message: 'Only company staff can create customer portal logins.' }, HTTP_STATUS.FORBIDDEN);
+      }
+      try {
+        const result = await upsertPortalLogin({ customer: data, email: portal.email, password: portal.password, name: portal.name });
+        return sendSuccess(res, {
+          ...data,
+          email: result.user.email,
+          portalAccess: { enabled: true, email: result.user.email, status: result.user.status, temporaryPassword: result.temporaryPassword }
+        }, HTTP_STATUS.CREATED);
+      } catch (portalErr) {
+        // Don't leave a half-created customer behind: the admin fixes the email and saves again
+        await prisma.customer.delete({ where: { id: data.id } }).catch(() => null);
+        if (portalErr && portalErr.status) {
+          return sendError(res, { code: portalErr.code, message: portalErr.message }, portalErr.status);
+        }
+        throw portalErr;
+      }
+    }
+
     return sendSuccess(res, data, HTTP_STATUS.CREATED);
   } catch (error) {
     next(error);
@@ -330,6 +355,17 @@ exports.update = async (req, res, next) => {
     const existing = await prisma.customer.findFirst({ where });
     if (!existing) {
       return sendError(res, { code: ERROR_CODES.NOT_FOUND, message: 'Customer not found' }, HTTP_STATUS.NOT_FOUND);
+    }
+
+    // The customer's email is its portal login link: changing it here would silently cut the login off
+    if (updateData.email !== undefined && String(updateData.email || '').trim().toLowerCase() !== String(existing.email || '').trim().toLowerCase()) {
+      const linkedLogin = await findPortalUser(existing);
+      if (linkedLogin) {
+        return sendError(res, {
+          code: ERROR_CODES.VALIDATION_ERROR,
+          message: 'This customer has a portal login. Change its email from the "Portal Login" section instead.'
+        }, HTTP_STATUS.BAD_REQUEST);
+      }
     }
 
     const ifMatch = req.headers['if-match'];
@@ -970,7 +1006,11 @@ exports.saveBillingRule = async (req, res, next) => {
       requiredReferences,
       requiredDocuments,
       autoCreateInvoice: autoCreateInvoice !== undefined ? Boolean(autoCreateInvoice) : true,
-      autoSendInvoice: autoSendInvoice !== undefined ? Boolean(autoSendInvoice) : false,
+      ...(autoSendInvoice !== undefined ? {
+        autoSendInvoice: typeof autoSendInvoice === 'string'
+          ? !['false', '0', ''].includes(autoSendInvoice.trim().toLowerCase())
+          : Boolean(autoSendInvoice)
+      } : {}),
       approvalRequired: approvalRequired !== undefined ? Boolean(approvalRequired) : Boolean(requireManualApproval),
       requireManualApproval: requireManualApproval !== undefined ? Boolean(requireManualApproval) : Boolean(approvalRequired),
       podRequired: podRequired !== undefined ? Boolean(podRequired) : true,
@@ -996,7 +1036,10 @@ exports.saveBillingRule = async (req, res, next) => {
          });
        } else {
          result = await prisma.customerBillingRule.create({
-           data: dataObj
+           data: {
+             ...dataObj,
+             ...(autoSendInvoice === undefined ? { autoSendInvoice: true } : {})
+           }
          });
        }
     }
@@ -1014,3 +1057,173 @@ exports.saveBillingRule = async (req, res, next) => {
 };
 
 
+
+// ============================================================================
+// CUSTOMER PORTAL LOGIN (lets a customer log in to see its invoices and request loads)
+// A portal login is a User with role CUSTOMER in the same company. It is linked to the
+// Customer record by email (see utils/customerScope.js), so the Customer's email is kept
+// equal to the login email.
+// ============================================================================
+const PORTAL_MANAGER_ROLES = ['SUPER_ADMIN', 'COMPANY_ADMIN', 'ACCOUNTS', 'DISPATCHER'];
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+const generateTempPassword = () => {
+  const crypto = require('crypto');
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789';
+  return Array.from(crypto.randomBytes(10)).map(b => chars[b % chars.length]).join('');
+};
+
+const findTenantCustomer = async (req, id) => {
+  const companyId = getEffectiveCompanyId(req);
+  const where = { id };
+  if (req.user?.role !== 'SUPER_ADMIN') {
+    if (!companyId) return null;
+    where.companyId = companyId;
+  }
+  return prisma.customer.findFirst({ where });
+};
+
+// The portal user currently linked to this customer (same company, role CUSTOMER, same email)
+const findPortalUser = async (customer) => {
+  if (!customer?.email) return null;
+  return prisma.user.findFirst({
+    where: { email: String(customer.email).trim().toLowerCase(), role: 'CUSTOMER', companyId: customer.companyId },
+    select: { id: true, email: true, name: true, status: true, createdAt: true }
+  });
+};
+
+/**
+ * Creates or updates the portal login for a customer.
+ * @returns {{ user, temporaryPassword|null, created:boolean }}
+ * @throws {{ status, code, message }}
+ */
+const upsertPortalLogin = async ({ customer, email, password, name }) => {
+  const bcrypt = require('bcryptjs');
+  const cleanEmail = String(email || customer.email || '').trim().toLowerCase();
+  if (!EMAIL_RE.test(cleanEmail)) {
+    throw { status: HTTP_STATUS.BAD_REQUEST, code: ERROR_CODES.VALIDATION_ERROR, message: 'Enter a valid login email for the customer.' };
+  }
+  const rawPassword = password ? String(password).trim() : '';
+  if (rawPassword && rawPassword.length < 8) {
+    throw { status: HTTP_STATUS.BAD_REQUEST, code: ERROR_CODES.VALIDATION_ERROR, message: 'Password must be at least 8 characters.' };
+  }
+
+  // Another customer of the same company must not use this email (the link would be ambiguous)
+  const otherCustomer = await prisma.customer.findFirst({
+    where: { companyId: customer.companyId, email: cleanEmail, NOT: { id: customer.id } },
+    select: { name: true }
+  });
+  if (otherCustomer) {
+    throw { status: HTTP_STATUS.CONFLICT || 409, code: ERROR_CODES.VALIDATION_ERROR, message: `This email is already used by customer '${otherCustomer.name}'.` };
+  }
+
+  const existingUser = await prisma.user.findFirst({ where: { email: cleanEmail } });
+  if (existingUser && !(existingUser.role === 'CUSTOMER' && existingUser.companyId === customer.companyId)) {
+    throw { status: HTTP_STATUS.CONFLICT || 409, code: ERROR_CODES.VALIDATION_ERROR, message: 'This email already belongs to another login (staff, driver or another company). Use a different email.' };
+  }
+
+  // If the customer was linked to a different login email before, retire that old login
+  const previousEmail = customer.email ? String(customer.email).trim().toLowerCase() : null;
+  const temporaryPassword = rawPassword ? null : (existingUser ? null : generateTempPassword());
+  const passwordToSet = rawPassword || temporaryPassword;
+
+  const user = await prisma.$transaction(async (tx) => {
+    if (previousEmail && previousEmail !== cleanEmail) {
+      await tx.user.updateMany({
+        where: { email: previousEmail, role: 'CUSTOMER', companyId: customer.companyId },
+        data: { status: 'SUSPENDED' }
+      });
+    }
+    await tx.customer.update({ where: { id: customer.id }, data: { email: cleanEmail } });
+
+    if (existingUser) {
+      return tx.user.update({
+        where: { id: existingUser.id },
+        data: {
+          status: 'ACTIVE',
+          name: name || existingUser.name || customer.name,
+          ...(passwordToSet ? { password: await bcrypt.hash(passwordToSet, 10) } : {})
+        },
+        select: { id: true, email: true, name: true, status: true }
+      });
+    }
+    return tx.user.create({
+      data: {
+        email: cleanEmail,
+        name: name || customer.contactName || customer.name,
+        password: await bcrypt.hash(passwordToSet, 10),
+        role: 'CUSTOMER',
+        status: 'ACTIVE',
+        companyId: customer.companyId
+      },
+      select: { id: true, email: true, name: true, status: true }
+    });
+  });
+
+  return { user, temporaryPassword, created: !existingUser };
+};
+exports.upsertPortalLogin = upsertPortalLogin;
+
+const requirePortalManager = (req, res) => {
+  if (PORTAL_MANAGER_ROLES.includes(String(req.user?.role || '').toUpperCase())) return true;
+  sendError(res, { code: ERROR_CODES.UNAUTHORIZED_ACCESS, message: 'Only company staff can manage customer portal logins.' }, HTTP_STATUS.FORBIDDEN);
+  return false;
+};
+
+// GET /company-admin/customers/:id/portal-access
+exports.getPortalAccess = async (req, res, next) => {
+  try {
+    if (!requirePortalManager(req, res)) return;
+    const customer = await findTenantCustomer(req, req.params.id);
+    if (!customer) return sendError(res, { code: ERROR_CODES.NOT_FOUND, message: 'Customer not found' }, HTTP_STATUS.NOT_FOUND);
+    const user = await findPortalUser(customer);
+    return sendSuccess(res, {
+      enabled: !!user && user.status === 'ACTIVE',
+      email: user?.email || customer.email || null,
+      status: user?.status || 'NONE',
+      createdAt: user?.createdAt || null
+    });
+  } catch (error) { next(error); }
+};
+
+// POST /company-admin/customers/:id/portal-access  { email, password? }  (create, re-enable or reset password)
+exports.savePortalAccess = async (req, res, next) => {
+  try {
+    if (!requirePortalManager(req, res)) return;
+    const customer = await findTenantCustomer(req, req.params.id);
+    if (!customer) return sendError(res, { code: ERROR_CODES.NOT_FOUND, message: 'Customer not found' }, HTTP_STATUS.NOT_FOUND);
+    const { email, password, name, resetPassword } = req.body || {};
+    // resetPassword without an explicit password: generate one and hand it back once
+    const generatedPassword = (!password && resetPassword) ? generateTempPassword() : null;
+    const result = await upsertPortalLogin({
+      customer,
+      email,
+      password: password || generatedPassword || '',
+      name
+    }).catch(err => { if (err && err.status) return { error: err }; throw err; });
+    if (result.error) return sendError(res, { code: result.error.code, message: result.error.message }, result.error.status);
+
+    const temporaryPassword = generatedPassword || result.temporaryPassword;
+    return sendSuccess(res, {
+      enabled: true,
+      email: result.user.email,
+      status: result.user.status,
+      created: result.created,
+      temporaryPassword
+    }, result.created ? HTTP_STATUS.CREATED : HTTP_STATUS.OK);
+  } catch (error) { next(error); }
+};
+
+// DELETE /company-admin/customers/:id/portal-access  (disable login; data is kept)
+exports.disablePortalAccess = async (req, res, next) => {
+  try {
+    if (!requirePortalManager(req, res)) return;
+    const customer = await findTenantCustomer(req, req.params.id);
+    if (!customer) return sendError(res, { code: ERROR_CODES.NOT_FOUND, message: 'Customer not found' }, HTTP_STATUS.NOT_FOUND);
+    const user = await findPortalUser(customer);
+    if (user) {
+      await prisma.user.update({ where: { id: user.id }, data: { status: 'SUSPENDED' } });
+    }
+    return sendSuccess(res, { enabled: false, email: user?.email || customer.email || null, status: user ? 'SUSPENDED' : 'NONE' });
+  } catch (error) { next(error); }
+};

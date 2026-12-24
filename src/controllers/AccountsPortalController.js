@@ -179,8 +179,11 @@ exports.getInvoices = async (req, res, next) => {
     // Customer portal: a linked customer only sees its own invoices
     const scopedCustomerId = await require('../utils/customerScope').getCustomerScopeId(req);
     if (scopedCustomerId) where.customerId = scopedCustomerId;
+    // Customers only see invoices that have been issued to them (never the company's drafts)
+    const isCustomerUser = String(req.user?.role || '').toUpperCase() === 'CUSTOMER';
+    if (isCustomerUser) where.status = { not: 'DRAFT' };
 
-    if (status && status !== 'ALL') {
+    if (status && status !== 'ALL' && !(isCustomerUser && status === 'REVIEW')) {
       if (status === 'REVIEW') {
         where.status = 'DRAFT';
       } else if (status === 'SENT') {
@@ -233,6 +236,9 @@ exports.getInvoices = async (req, res, next) => {
       return {
         id: inv.invoiceNumber || `INV-${inv.id.slice(0, 6)}`,
         realId: inv.id,
+        invoiceNumber: inv.invoiceNumber || null,
+        loadRef: inv.load?.loadRef || null,
+        createdAt: inv.createdAt,
         customer: inv.customer?.name || 'Customer',
         customerId: inv.customerId,
         loadId: inv.loadId ? (inv.load?.loadNumber || `LD-${inv.loadId.slice(0, 5)}`) : 'N/A',
